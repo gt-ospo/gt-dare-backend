@@ -28,7 +28,7 @@ selected chat model.
 | Memory extraction | After eligible chat turns and during user-requested historical import | Shared background model | `BackgroundModelService`; queued on the memory worker | Yes |
 | Advanced RAG query analysis | Before retrieval when Advanced RAG is enabled; produces intent, keywords, rewrite, and HyDE text | Shared background model | `BackgroundModelService`; falls back to the raw query if analysis fails | Yes |
 | Memory embeddings | When a memory statement is stored and when memory retrieval embeds a query | `text-embedding-3-small`, 512 dimensions | Direct OpenAI client using the server OpenAI key | No |
-| Document/library embeddings | During chunk ingestion and semantic document queries | `text-embedding-3-large`, normally 3,072 dimensions | Direct OpenAI helper using the server OpenAI key | No |
+| Document/library embeddings | During chunk ingestion and semantic document queries | Default helper requests `text-embedding-3-large`, normally 3,072 dimensions; GT-DARE also supports SPIN profiles | Deployment-dependent; see [Document and library vectors](#document-and-library-vectors) | No |
 | Advanced RAG reranking | After candidate retrieval | `BAAI/bge-reranker-v2-m3` by default | Local `sentence-transformers` CrossEncoder | No |
 | Document structure parsing | During file ingestion | Docling's local parsing/layout model stack | Local process; OCR is disabled in this path | No |
 | Document vision enrichment | For figures and textless PDF pages before chunking | The user's `vision_model` default, overridable per OCR run; candidates come from the active wallet, recommendation first (`DOCUMENT_ENRICHMENT_MODEL` for the catalog, newest Gemini Flash for a proxy) | `core/services/vision_model_service.py`; dispatch and billing follow the chosen model's provider or the LiteLLM proxy | No |
@@ -85,13 +85,21 @@ lists one.
 
 ### Document and library vectors
 
-`core/helpers/openai.py`, `core/services/document_processor.py`, and the RAG
-retrievers use `text-embedding-3-large` for file chunks and document queries.
-This is a second direct OpenAI path and is also independent of the Background
-model selector.
+The default helper in `core/helpers/openai.py` requests the
+`text-embedding-3-large` model identifier for document and library vectors,
+independently of the Background model selector. That identifier does not by
+itself establish which endpoint or model produced an existing index.
 
-The two embedding pipelines intentionally have different dimensions and vector
-stores, so changing either model requires a compatible re-embedding migration.
+The [GT-DARE frontend guide](https://github.com/gt-ospo/gt-dare-frontend/blob/c07024e448bb705c5067700bc24784e6206823db/docs/gt-user-guide.md#connect-your-spin-account)
+says new document uploads use IBM Granite and describes existing SPIN-indexed
+documents. The backend has a separate processing path for SPIN profiles. Verify
+the current deployment routing and each index's provenance before changing an
+embedding model, reprocessing documents, or re-importing a shared library.
+Different embedding spaces are not interchangeable merely because their
+vector lengths or labels match.
+
+Changing an embedding model requires a compatibility check and, where needed,
+a migration of the affected vectors.
 
 ## Retrieval layers that do not call a hosted generative model
 
