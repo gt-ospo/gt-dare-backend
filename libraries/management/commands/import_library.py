@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 import requests
 from django.core.management.base import BaseCommand, CommandError
 
+from core.config.vector_db import get_library_namespace
 from core.helpers.openai import OpenAIWrapper
 from libraries.constants import VectorBackend
 from libraries.models import SharedLibrary
@@ -161,7 +162,18 @@ class Command(BaseCommand):
                 "SOURCE_WEAVIATE_CLASS."
             )
 
-        library = self._get_or_create_library(opts["library"], opts)
+        if dry_run:
+            library = SharedLibrary.objects.filter(slug=opts["library"]).first()
+            if library is None:
+                library = SharedLibrary(
+                    slug=opts["library"],
+                    name=opts["name"] or opts["library"],
+                    curator=opts["curator"],
+                    backend=opts["backend"],
+                    namespace=get_library_namespace(opts["library"]),
+                )
+        else:
+            library = self._get_or_create_library(opts["library"], opts)
         container = (
             library.weaviate_class
             if library.backend == VectorBackend.WEAVIATE
