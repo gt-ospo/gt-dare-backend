@@ -7,6 +7,8 @@ import json
 import logging
 import zipfile
 
+from django.db.models import OuterRef, Subquery
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -124,7 +126,16 @@ class ResearchProjectViewSet(
         return ResearchProjectSerializer
 
     def get_queryset(self):
-        return ResearchProject.active_objects.filter(user=self.request.user)
+        # Match the run detail's ran_at and its visibility rules, including
+        # records from before started_at was populated.
+        latest_run = (
+            ResearchAgentRun.active_objects.filter(project_id=OuterRef("pk"))
+            .annotate(ran_at=Coalesce("started_at", "created_at"))
+            .order_by("-ran_at")
+        )
+        return ResearchProject.active_objects.filter(user=self.request.user).annotate(
+            last_run_at=Subquery(latest_run.values("ran_at")[:1])
+        )
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)

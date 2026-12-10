@@ -37,6 +37,7 @@ class ResearchProjectSerializer(serializers.ModelSerializer):
     pending_review_count = serializers.SerializerMethodField()
     approved_count = serializers.SerializerMethodField()
     source_count = serializers.SerializerMethodField()
+    last_run_at = serializers.DateTimeField(read_only=True, default=None)
     # Write-only: file metadata from the create wizard, persisted as sources.
     sources = serializers.ListField(
         child=serializers.DictField(),
@@ -58,6 +59,7 @@ class ResearchProjectSerializer(serializers.ModelSerializer):
             "pending_review_count",
             "approved_count",
             "source_count",
+            "last_run_at",
             "sources",
             "created_at",
             "updated_at",
