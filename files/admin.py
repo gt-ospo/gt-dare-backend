@@ -1,5 +1,7 @@
+from django import forms
 from django.contrib import admin, messages
 
+from core.services.document_embedding_profiles import GRANITE
 from core.services.index_health import check_index_health
 
 from .models import File, FileShare, Tag, VectorIndexAttempt
@@ -19,8 +21,44 @@ class TagAdmin(admin.ModelAdmin):
     list_filter = ("user",)
 
 
+class FileAdminForm(forms.ModelForm):
+    class Meta:
+        model = File
+        fields = "__all__"
+
+    def clean(self):
+        cleaned_data = super().clean()
+        user = cleaned_data.get("user")
+        if user is not None and not self.instance._state.adding:
+            db = self.instance._state.db or "default"
+            original = (
+                File._base_manager.using(db)
+                .filter(pk=self.instance.pk)
+                .values_list("user_id", "embedding_model")
+                .first()
+            )
+            if original is not None and original[0] != user.pk:
+                has_personal_history = (
+                    VectorIndexAttempt.objects.using(db)
+                    .filter(file_id=self.instance.pk)
+                    .exclude(embedding_model=GRANITE)
+                    .exists()
+                )
+                target_model = cleaned_data.get("embedding_model", self.instance.embedding_model)
+                if (original[1] != GRANITE or target_model != GRANITE
+                        or has_personal_history):
+                    self.add_error("user",
+                        "This file uses a non-Granite embedding model or has "
+                        "non-Granite embedding history. Its owner cannot be "
+                        "changed here; contact "
+                        "support for assistance."
+                    )
+        return cleaned_data
+
+
 @admin.register(File)
 class FileAdmin(admin.ModelAdmin):
+    form = FileAdminForm
     list_display = (
         "name",
         "user",

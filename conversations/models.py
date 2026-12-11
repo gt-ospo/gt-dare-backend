@@ -576,6 +576,10 @@ class Conversation(BaseModel):
         default=False,
         help_text="Enable Claude web fetch for user-provided URLs and PDFs.",
     )
+    code_sandbox_enabled = models.BooleanField(
+        default=False,
+        help_text="Let OpenAI and Claude models run Python on the chat's full-text files.",
+    )
     image_generation_enabled = models.BooleanField(
         default=False, help_text="Enable AI image generation for this conversation."
     )
@@ -682,6 +686,14 @@ class Conversation(BaseModel):
         default=False,
         help_text="Whether this conversation is marked as a favorite by its owner.",
     )
+    project = models.ForeignKey(
+        "projects.PersonalProject",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="conversations",
+        help_text="Personal project this conversation is filed under, if any.",
+    )
 
     # Sharing / publishing
     is_published = models.BooleanField(
@@ -761,6 +773,7 @@ class Conversation(BaseModel):
                 history_limit=self.history_limit,
                 web_search_enabled=self.web_search_enabled,
                 web_fetch_enabled=self.web_fetch_enabled,
+                code_sandbox_enabled=self.code_sandbox_enabled,
                 image_generation_enabled=self.image_generation_enabled,
                 artifacts_enabled=self.artifacts_enabled,
                 selected_model=self.selected_model,
@@ -768,6 +781,8 @@ class Conversation(BaseModel):
                     self.selected_media_ids.copy() if self.selected_media_ids else []
                 ),
                 prompt=self.prompt,
+                # A fork belongs to another user, who cannot see this project.
+                project=self.project if user in (None, self.user) else None,
                 sort_order=self.sort_order,
                 selected_agent=self.selected_agent,
                 # Copy file/embedding selections for forked conversations
@@ -893,6 +908,12 @@ class Message(BaseModel):
         blank=True,
         related_name="messages",
         help_text="The LLM used to generate this message (null for user messages or LiteLLM-routed dispatches).",
+    )
+    llm_name = models.CharField(
+        max_length=255,
+        null=True,
+        blank=True,
+        help_text="Name of the LLM, recorded when the model is deleted so history keeps its label.",
     )
     litellm_key = models.ForeignKey(
         "billing.LiteLLMKey",
@@ -1560,6 +1581,10 @@ class Artifact(BaseModel):
             language=self.language,
             outline=self.outline,
             content=self.content,
+            filename=self.filename,
+            content_type=self.content_type,
+            source_tool=self.source_tool,
+            metadata=self.metadata,
             estimated_sections=self.estimated_sections,
             current_section=self.current_section,
             status=ArtifactStatus.PLANNING,

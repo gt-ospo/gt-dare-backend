@@ -4,7 +4,7 @@ import resend
 from django.conf import settings
 from django.core.mail import EmailMessage, EmailMultiAlternatives
 
-resend.api_key = settings.EMAIL_HOST_PASSWORD
+resend.api_key = settings.RESEND_API_KEY
 
 
 def send_email_via_resend(
@@ -33,6 +33,11 @@ def send_email_via_resend(
             "subject": subject,
             "text": email_message.body,
         }
+
+    if email_message.cc:
+        params["cc"] = email_message.cc
+    if email_message.bcc:
+        params["bcc"] = email_message.bcc
 
     reply_to = email_message.reply_to or next(
         (

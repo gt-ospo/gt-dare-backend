@@ -11,7 +11,7 @@ import markdown
 import weasyprint
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, OuterRef, Prefetch, Subquery
+from django.db.models import Count, OuterRef, Q, Subquery
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.template.loader import render_to_string
@@ -23,9 +23,11 @@ from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from agents.services.agent_service import apply_agent
 from conversations.api.content_negotiation import ArtifactDownloadContentNegotiation
 from conversations.api.mixins import ConversationSharingMixin
 from conversations.constants import (
+    SOCRATIC_HISTORY_LIMIT,
     ArtifactStatus,
     ArtifactType,
     SharingErrorCode,
@@ -42,6 +44,7 @@ from conversations.models import (
     ModelCardData,
     Snippet,
 )
+from conversations.services.artifact_service import open_snippet_artifact
 from conversations.services.conversation_preference_service import (
     ConversationPreferenceError,
     ConversationPreferenceService,
@@ -57,6 +60,7 @@ from conversations.services.llm_filter_service import (
     filter_for_bot,
     parse_scope,
 )
+from conversations.services.message_query_service import messages_for_display
 from conversations.services.sharing_service import (
     ConversationSharingService,
     SharingValidationError,
@@ -67,10 +71,13 @@ from dare_tools.services.artifact_pdf_generator import (
     generate_pptx_pdf_bytes,
 )
 from dare_tools.services.pptx_generator import generate_pptx_bytes
+from projects.services.project_service import start_chat_in_project
 from sharing.services.sharing_service import SharingService
+from users.constants import AuthSourceChoice
 from users.utils import detect_platform_from_request
 
 from .serializers import (
+    ApplyAgentSerializer,
     ArtifactCheckpointSerializer,
     ArtifactListSerializer,
     ArtifactSerializer,
@@ -82,6 +89,7 @@ from .serializers import (
     MessageSerializer,
     ModelCardDataListSerializer,
     ModelCardDataSerializer,
+    SnippetArtifactRequestSerializer,
 )
 
 # fmt: on
@@ -98,23 +106,32 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
 
     @staticmethod
     def _annotate_fallback_llm(queryset):
-        """Annotate `_fallback_llm_id` from the latest message's llm.
+        """Annotate the model the conversation last used, from its messages.
 
         The conversation's own `selected_model` was historically not
         updated when users sent messages, so older conversations read
         back as null and the UI re-prompts for a model. Every Message
-        still records the llm it used, so we surface the most recent
-        non-null one as a per-row fallback the serializer can use.
+        still records what answered it: `_fallback_llm_id` is the most
+        recent DARE model, and `_last_litellm_key_id` /
+        `_last_litellm_model` are set when the most recent answer came
+        through a LiteLLM key, which has no LLM row to point at.
         """
+        messages = Message.active_objects.filter(conversation=OuterRef("pk"))
         latest_llm = (
-            Message.active_objects.filter(
-                conversation=OuterRef("pk"),
-                llm__isnull=False,
-            )
+            messages.filter(llm__isnull=False)
             .order_by("-created_at")
             .values("llm_id")[:1]
         )
-        return queryset.annotate(_fallback_llm_id=Subquery(latest_llm))
+        latest_answer = messages.filter(
+            Q(llm__isnull=False) | Q(litellm_key__isnull=False)
+        ).order_by("-created_at")
+        return queryset.annotate(
+            _fallback_llm_id=Subquery(latest_llm),
+            _last_litellm_key_id=Subquery(latest_answer.values("litellm_key_id")[:1]),
+            _last_litellm_model=Subquery(
+                latest_answer.values("litellm_model_name")[:1]
+            ),
+        )
 
     @staticmethod
     def _with_list_relations(queryset):
@@ -126,6 +143,7 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
             "prompt__published",
             "user",
             "selected_agent",
+            "project",
         ).prefetch_related("selected_mcp_servers", "selected_dare_tools")
 
     def get_queryset(self):
@@ -175,6 +193,12 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
         if bot_id is not None:
             queryset = queryset.filter(bot_id=bot_id)
 
+        project = self.request.query_params.get("project", None)
+        if project is not None:
+            if not project.isdigit():
+                return Conversation.active_objects.none()
+            queryset = queryset.filter(project_id=int(project))
+
         return self._annotate_fallback_llm(
             self._with_list_relations(queryset)
         ).order_by("sort_order", "-created_at")
@@ -189,10 +213,15 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
             and self.request.user.is_authenticated
         ):
             user = self.request.user
-        serializer.save(user=user, source=platform_source)
+        extra = {}
+        if platform_source == AuthSourceChoice.SOCRATIC_BOTS:
+            extra["history_limit"] = SOCRATIC_HISTORY_LIMIT
+        serializer.save(user=user, source=platform_source, **extra)
         if user and hasattr(user, "default_prompt") and user.default_prompt:
             serializer.instance.prompt = user.default_prompt
             serializer.instance.save()
+        if serializer.instance.project_id:
+            start_chat_in_project(serializer.instance)
 
     @action(detail=False, methods=["patch"], url_path="update-sort-order")
     def update_sort_order(self, request):
@@ -411,6 +440,24 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
         serializer = self.get_serializer(updated_conversation)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="apply-agent",
+        permission_classes=[IsAuthenticated],
+    )
+    def apply_agent(self, request, conversation_id=None):
+        """Give the chat an agent's whole setup, or detach it with `agent: null`."""
+        conversation = self.get_object()
+        serializer = ApplyAgentSerializer(
+            data=request.data, context=self.get_serializer_context()
+        )
+        serializer.is_valid(raise_exception=True)
+        apply_agent(conversation, serializer.validated_data["agent"])
+        return Response(
+            self.get_serializer(self.get_queryset().get(pk=conversation.pk)).data
+        )
+
     @action(detail=True, methods=["get"], url_path="messages")
     def list_messages(self, request, conversation_id=None):
         """
@@ -438,19 +485,7 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
                 )
             )
 
-        messages = (
-            Message.active_objects.filter(conversation=conversation)
-            .select_related("llm")
-            .prefetch_related(
-                "files",
-                "tags",
-                "snippets__file",
-                "web_search_sources",
-                "mcp_tool_calls",
-                Prefetch("artifacts", queryset=Artifact.active_objects.all()),
-            )
-            .order_by("created_at")
-        )
+        messages = messages_for_display(conversation).order_by("created_at")
 
         serializer = MessageSerializer(
             messages, many=True, context={"request": request}
@@ -486,6 +521,30 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
 
         serializer = ArtifactListSerializer(queryset, many=True)
         return Response(serializer.data)
+
+    @list_artifacts.mapping.post
+    def create_snippet_artifact(self, request, conversation_id=None):
+        """Open a message code block as an artifact (idempotent per block)."""
+        conversation = self.get_object()
+        if conversation.user_id != request.user.id:
+            raise NotFound()
+
+        payload = SnippetArtifactRequestSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        data = payload.validated_data
+
+        message = get_object_or_404(
+            Message.active_objects, id=data["message_id"], conversation=conversation
+        )
+        artifact, created = open_snippet_artifact(
+            message=message,
+            language=data["language"],
+            content=data["content"],
+        )
+        return Response(
+            ArtifactSerializer(artifact).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=["get"], url_path="artifacts/(?P<artifact_id>[^/.]+)")
     def artifact_detail(self, request, conversation_id=None, artifact_id=None):
@@ -904,9 +963,18 @@ class ArtifactContentView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        # Create new version with updated content
+        # Branch from the newest version so editing an older one never
+        # produces a duplicate version number.
         with transaction.atomic():
-            new_artifact = artifact.create_new_version()
+            latest = (
+                Artifact.active_objects.select_for_update()
+                .filter(artifact_group=artifact.artifact_group)
+                .order_by("-version")
+                .first()
+                if artifact.artifact_group
+                else None
+            )
+            new_artifact = (latest or artifact).create_new_version()
             new_artifact.content = new_content
             new_artifact.status = ArtifactStatus.COMPLETED
             new_artifact.save(update_fields=["content", "status", "updated_at"])
@@ -1067,7 +1135,8 @@ class LLMViewSet(viewsets.ModelViewSet):
         """
         Standard list returns the access-code-group filtered catalog.
 
-        When `?wallet_scope=active` or `?wallet_scope=bot:<id>` is supplied,
+        When `?wallet_scope=active`, `?wallet_scope=bot:<id>` or
+        `?wallet_scope=bot:new` is supplied,
         the response is wrapped as `{models: [...], wallet: {...}}` filtered
         by the wallet that will pay (per the wallet router). Legacy callers
         omitting the param get the historical flat list shape unchanged.
@@ -1079,14 +1148,19 @@ class LLMViewSet(viewsets.ModelViewSet):
         base_qs = self.get_queryset()
         if scope.kind == "active":
             models, meta = filter_for_active_wallet(request.user, base_qs)
-        else:  # scope.kind == "bot"
-            config = SocraticBooksClient.get_bot_billing_config(scope.bot_id)
-            if config is None or config.owner_dare_user_id != getattr(
-                request.user, "id", None
+        else:  # scope.kind == "bot"; a bot being created is the caller's own
+            config = (
+                SocraticBooksClient.get_bot_billing_config(scope.bot_id)
+                if scope.bot_id is not None
+                else None
+            )
+            if scope.bot_id is not None and (
+                config is None
+                or config.owner_dare_user_id != getattr(request.user, "id", None)
             ):
                 return Response(
-                    {"detail": "Not authorized for this bot."},
-                    status=status.HTTP_403_FORBIDDEN,
+                    {"detail": "Bot not found."},
+                    status=status.HTTP_404_NOT_FOUND,
                 )
             models, meta = filter_for_bot(scope.bot_id, request.user, base_qs)
 
@@ -1198,17 +1272,18 @@ class ModelCardDataViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_object(self):
         slug = self.kwargs.get("slug")
+        cards = ModelCardData.objects.prefetch_related("source_clusters__sources")
 
         # Try exact slug match first
         try:
-            return ModelCardData.objects.get(slug=slug)
+            return cards.get(slug=slug)
         except ModelCardData.DoesNotExist:
             pass
 
         # Fallback: search name_variants
-        for card in ModelCardData.objects.all():
+        for card in ModelCardData.objects.only("id", "name_variants"):
             if slug in [v.lower().replace(" ", "-") for v in card.name_variants]:
-                return card
+                return cards.get(pk=card.pk)
 
         raise NotFound("Model card not found")
 

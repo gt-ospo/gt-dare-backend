@@ -19,9 +19,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 from channels.db import database_sync_to_async
 from django.utils import timezone
+from django.utils.translation import gettext_lazy as _
 from djangorestframework_camel_case.util import camelize
 
 from billing.constants import UserWalletPreferenceTypeChoice
+from billing.constants import LITELLM_SPEND_LIMIT_REACHED
+from billing.exceptions import BotModelUnavailable, PaymentRequiredError
 from conversations.api.serializers import ArtifactListSerializer
 from conversations.constants import (
     DEFAULT_AI_SENDER_NAME,
@@ -66,6 +69,8 @@ from conversations.services.tool_loop_service import ToolLoopResult, ToolLoopSer
 from conversations.services.web_search_source_service import WebSearchSourceService
 from conversations.services.websocket_response_service import WebSocketResponseService
 from core.services.billing_service import BillingService, tracks_free_dare_wallet_usage
+from core.services.api_key_service import get_chat_dispatch_credentials
+from core.services.code_sandbox import sandbox_outputs, save_sandbox_file
 from core.services.conversation_service import ConversationService
 from core.services.dtos import LLMDescriptor, LLMQueryRequestBuilder
 from core.services.file_upload_service import FileUploadService
@@ -75,10 +80,23 @@ from core.services.sb_client import SocraticBooksClient
 from core.services.turn_dispatch_snapshot import capture_turn_dispatch
 from dare_tools.services.retrieval_tool_executor import RetrievalScope
 from memory.tasks import run_memory_writer
+from users.constants import AuthSourceChoice
 from users.utils import should_run_learning_progress
 from users.constants import AuthSourceChoice
 
 logger = logging.getLogger(__name__)
+
+BOT_OWNER_ALLOWANCE_USED = _(
+    "This bot's owner has used their AI gateway allowance. Ask them to raise it."
+)
+
+# Socket error code for each billing refusal a turn can hit before dispatch.
+_DISPATCH_ERROR_CODES = {
+    LITELLM_SPEND_LIMIT_REACHED: ErrorCode.SPEND_LIMIT_REACHED,
+    "BOT_CAP_REACHED": "bot_cap_reached",
+    "BOT_CONFIG_UNAVAILABLE": "bot_config_unavailable",
+    "LITELLM_UNAVAILABLE": ErrorCode.VALIDATION_ERROR,
+}
 
 
 class MessageCoordinator:
@@ -271,6 +289,27 @@ class MessageCoordinator:
 
         await save_tool_calls()
 
+    async def _save_sandbox_files(
+        self, message_obj: "Message", token_usage: Optional[Dict], regenerate: bool
+    ) -> None:
+        """Attach the charts and files the code sandbox produced to the reply.
+
+        A regenerated reply drops the previous attempt's outputs even when the
+        new attempt produced none.
+        """
+        sandbox_files = (token_usage or {}).get("sandbox_files") or []
+        if not sandbox_files and not regenerate:
+            return
+
+        @database_sync_to_async
+        def attach():
+            if regenerate:
+                message_obj.files.remove(*sandbox_outputs(message_obj))
+            for sandbox_file in sandbox_files:
+                message_obj.files.add(save_sandbox_file(sandbox_file, self.user))
+
+        await attach()
+
     async def _save_memory_context(
         self,
         message_obj: "Message",
@@ -336,15 +375,16 @@ class MessageCoordinator:
                 else (model_id or message_data.get("model_id"))
             )
             if descriptor is None:
-                await self.send_error(
-                    ErrorCode.VALIDATION_ERROR, "Selected AI model not found"
-                )
+                await self._send_model_unavailable()
                 return None
             dispatch_handle = descriptor.to_dispatch_handle()
             snapshot = None
             if self.user and self.conversation.source == AuthSourceChoice.DARE and not self.conversation.bot_id and not descriptor.is_audio_transcriber:
                 try:
                     snapshot = await database_sync_to_async(capture_turn_dispatch)(self.user, descriptor)
+                except PaymentRequiredError as error:
+                    await self._send_dispatch_payment_error(error)
+                    return None
                 except ValueError as error:
                     await self.send_error(ErrorCode.VALIDATION_ERROR, str(error))
                     return None
@@ -379,6 +419,8 @@ class MessageCoordinator:
                         cap_error.get("details"),
                     )
                     return None
+            if await self._reject_if_undispatchable(descriptor):
+                return None
 
             # Save attached images and combine with existing file_ids
             attached_image_ids = await self._save_attached_images(
@@ -482,7 +524,9 @@ class MessageCoordinator:
                 return None
 
             # Get the preceding user message
-            preceding_user_message = await self._get_preceding_user_message()
+            preceding_user_message = await self._get_preceding_user_message(
+                before=ai_message
+            )
             if not preceding_user_message:
                 await self.send_error(
                     ErrorCode.NO_USER_MESSAGE, ErrorMessage.NO_USER_MESSAGE
@@ -502,9 +546,7 @@ class MessageCoordinator:
                 default=LLMDescriptor.from_message(ai_message),
             )
             if descriptor is None:
-                await self.send_error(
-                    ErrorCode.VALIDATION_ERROR, "Selected AI model not found"
-                )
+                await self._send_model_unavailable()
                 return None
             dispatch_handle = descriptor.to_dispatch_handle()
 
@@ -530,6 +572,9 @@ class MessageCoordinator:
             ):
                 try:
                     snapshot = await database_sync_to_async(capture_turn_dispatch)(self.user, descriptor)
+                except PaymentRequiredError as error:
+                    await self._send_dispatch_payment_error(error)
+                    return None
                 except ValueError as error:
                     await self.send_error(ErrorCode.VALIDATION_ERROR, str(error))
                     return None
@@ -550,6 +595,8 @@ class MessageCoordinator:
                         ErrorMessage.INSUFFICIENT_CREDITS,
                     )
                     return None
+            if await self._reject_if_undispatchable(descriptor):
+                return None
 
             # Bind this generation to its actual dispatch identity. Each
             # regeneration fetched its own message instance, so concurrent
@@ -662,6 +709,19 @@ class MessageCoordinator:
         finally:
             self._generation_tasks.pop(message_obj.id, None)
 
+    async def _record_history_limit(self, history_limit: int) -> None:
+        """Keep the conversation's stored window equal to what the bot replays."""
+        if self.conversation.history_limit == history_limit:
+            return
+        # A queryset update, not save(): the first turn's title task refreshes
+        # this same instance concurrently and would reset the field before save.
+        await database_sync_to_async(
+            Conversation.active_objects.filter(pk=self.conversation.pk)
+            .exclude(history_limit=history_limit)
+            .update
+        )(history_limit=history_limit)
+        self.conversation.history_limit = history_limit
+
     async def _ensemble_for_turn(self, message_data: Dict[str, Any]):
         """The turn's ensemble request, or None when the feature is off for this user.
 
@@ -690,6 +750,24 @@ class MessageCoordinator:
         self._cancellable_message_ids.discard(message_id)
         task.cancel()
         return True
+
+    def active_generation_ids(self) -> List[int]:
+        """AI message ids still streaming (and stoppable) on this coordinator."""
+        return [
+            mid
+            for mid in self._cancellable_message_ids
+            if mid in self._generation_tasks and not self._generation_tasks[mid].done()
+        ]
+
+    async def send_active_generations(self) -> None:
+        """Tell a re-attaching client which messages are still being generated.
+
+        Persisted history holds only the empty placeholder until the turn is
+        finalized, so without this a client that switched away and back
+        renders a running turn as finished.
+        """
+        for message_id in self.active_generation_ids():
+            await self.send({"type": "generation_active", "messageId": message_id})
 
     async def stream_ai_response(
         self,
@@ -744,6 +822,8 @@ class MessageCoordinator:
                 message_obj=message_obj,
                 platform=self.platform,
             )
+            if self.platform == AuthSourceChoice.SOCRATIC_BOTS:
+                await self._record_history_limit(request.context.history_limit)
 
             # Image generation / audio transcription bypass the tool loop —
             # single-pass flows with their own usage payloads.
@@ -835,6 +915,7 @@ class MessageCoordinator:
                 await self._save_provider_tool_calls(
                     message_obj, token_usage, regenerate
                 )
+                await self._save_sandbox_files(message_obj, token_usage, regenerate)
                 await self._save_memory_context(message_obj, token_usage)
                 logger.info(
                     "[journey] mid=%s finalizing: text=%d chars, tokens=%s/%s",
@@ -1091,7 +1172,15 @@ class MessageCoordinator:
             return
         try:
             message_obj.usage_details = usage_breakdown
-            message_obj.save(update_fields=["usage_details"])
+            updated = Message._base_manager.filter(pk=message_obj.pk).update(
+                usage_details=usage_breakdown
+            )
+            # Clients soft-delete, so a vanished row is an anomaly worth a Sentry event.
+            if not updated:
+                logger.error(
+                    "Message %s row vanished mid-stream; usage breakdown dropped.",
+                    message_obj.id,
+                )
         except Exception:
             logger.exception(
                 "Failed to save usage breakdown",
@@ -1122,6 +1211,49 @@ class MessageCoordinator:
             send_error_callback=self.send_error,
             mark_as_regenerated_callback=self._mark_as_regenerated,
         )
+
+    async def _reject_if_undispatchable(self, descriptor: LLMDescriptor) -> bool:
+        """Resolve this turn's credentials up front and report why they can't be.
+
+        The same resolution runs again at dispatch; doing it here keeps a spend
+        limit or an unsponsorable bot model from creating an empty reply.
+        """
+        try:
+            await get_chat_dispatch_credentials(
+                descriptor.provider,
+                self.user,
+                bot_id=self.conversation.bot_id,
+                litellm_model_ref=descriptor.litellm_model_ref,
+            )
+        except BotModelUnavailable as error:
+            await self.send_error(ErrorCode.BOT_MODEL_UNAVAILABLE, str(error))
+            return True
+        except PaymentRequiredError as error:
+            await self._send_dispatch_payment_error(error)
+            return True
+        return False
+
+    async def _send_dispatch_payment_error(self, error):
+        message = str(error)
+        if (
+            self.conversation.bot_id is not None
+            and error.code == LITELLM_SPEND_LIMIT_REACHED
+        ):
+            # In a bot the gateway allowance spent is the owner's, not the chatter's.
+            message = str(BOT_OWNER_ALLOWANCE_USED)
+        await self.send_error(
+            _DISPATCH_ERROR_CODES.get(error.code, ErrorCode.INSUFFICIENT_BALANCE),
+            message,
+            error.details,
+        )
+
+    async def _send_model_unavailable(self) -> None:
+        if self.conversation.bot_id is not None:
+            await self.send_error(
+                ErrorCode.BOT_MODEL_UNAVAILABLE, str(BotModelUnavailable())
+            )
+            return
+        await self.send_error(ErrorCode.VALIDATION_ERROR, "Selected AI model not found")
 
     @staticmethod
     def _public_bot_cap_error(bot_id: int) -> Optional[Dict[str, Any]]:
@@ -1173,7 +1305,7 @@ class MessageCoordinator:
     async def _fetch_progress_llm(self, llm_id) -> Optional[LLM]:
         """Resolve the Socratic progress-assessment LLM by numeric id.
 
-        Progress LLMs are configured per-bot in SocraticBooks and are always
+        Progress LLMs are configured per-bot in Socratic Bots and are always
         DB-backed (never LiteLLM-routed), so we stringify the bare id to
         feed the opaque-id parser.
         """
@@ -1255,16 +1387,19 @@ class MessageCoordinator:
             the id nor the conversation default resolves.
         """
         if model_id:
-            return await parse_model_id(model_id, user=self.user)
+            return await parse_model_id(
+                model_id, user=self.user, bot_id=self.conversation.bot_id
+            )
         if default is not None:
             return default
         return await get_conversation_default_descriptor(
             self.conversation, user=self.user
         )
 
-    async def _get_preceding_user_message(self) -> Optional[Message]:
-        """Get the most recent user message in the conversation."""
-        return await fetch_preceding_user_message(self.conversation)
+    async def _get_preceding_user_message(
+        self, before: Optional[Message] = None
+    ) -> Optional[Message]:
+        return await fetch_preceding_user_message(self.conversation, before)
 
     async def send_conversation_history(self):
         """Send conversation history and artifacts to client."""
