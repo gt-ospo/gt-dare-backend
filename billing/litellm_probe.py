@@ -8,10 +8,53 @@ nothing about how DARE reaches the model, and reading it as a transport was
 a source of misrouting.
 """
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+import logging
 from typing import List, Optional
 
 import httpx
+from django.utils.translation import gettext as _
+from core.services.nrp_url_policy import NRPURLPolicyError, normalize_nrp_url
+
+
+# Probe URLs and responses can contain credentials. HTTPX logs complete URLs and
+# server-controlled reason phrases even at INFO. Restrict the filter to this
+# synchronous probe context so unrelated HTTP traffic keeps its normal logs.
+_probe_logging = ContextVar("litellm_probe_logging", default=False)
+
+
+class _ProbeLogFilter(logging.Filter):
+    def filter(self, record):
+        if _probe_logging.get():
+            record.msg = "LiteLLM gateway HTTP event (details omitted)"
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return True
+
+
+_probe_log_filter = _ProbeLogFilter()
+
+
+def _get_without_sensitive_logs(url, **kwargs):
+    # HTTPcore logger filters must be installed on their emitting children:
+    # ancestor logger filters are not consulted when records propagate.
+    for name in (
+        "httpx",
+        "httpcore.connection",
+        "httpcore.proxy",
+        "httpcore.socks",
+        "httpcore.http11",
+        "httpcore.http2",
+    ):
+        logging.getLogger(name).addFilter(_probe_log_filter)
+    token = _probe_logging.set(True)
+    try:
+        return httpx.get(url, **kwargs)
+    finally:
+        _probe_logging.reset(token)
 
 
 @dataclass(frozen=True)
@@ -41,7 +84,7 @@ class LiteLLMProbeResult:
 def _chat_modes(root: str, headers: dict, timeout: float) -> dict:
     """Read optional LiteLLM metadata. Unknown modes retain legacy behavior."""
     try:
-        response = httpx.get(
+        response = _get_without_sensitive_logs(
             root.removesuffix("/v1") + "/model/info",
             headers=headers,
             timeout=timeout,
@@ -69,6 +112,15 @@ def _chat_modes(root: str, headers: dict, timeout: float) -> dict:
 def probe_litellm_connection(
     base_url: str, api_key: str, *, timeout: float = 10.0
 ) -> LiteLLMProbeResult:
+    try:
+        base_url, _is_nrp = normalize_nrp_url(base_url)
+    except NRPURLPolicyError:
+        return LiteLLMProbeResult(
+            ok=False,
+            error=_(
+                "Check that the NRP base URL uses HTTPS and contains no credentials, query or fragment."
+            ),
+        )
     # OpenAI-SDK convention: `base_url` is the API root (typically ending in
     # `/v1`), and endpoint paths are appended directly. We mirror that here
     # so the probe URL matches what the dispatcher will hit. If the caller
@@ -79,7 +131,7 @@ def probe_litellm_connection(
     url = root + "/models"
     headers = {"Authorization": f"Bearer {api_key}"}
     try:
-        response = httpx.get(url, headers=headers, timeout=timeout)
+        response = _get_without_sensitive_logs(url, headers=headers, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
         entries = payload.get("data", []) if isinstance(payload, dict) else []
@@ -93,9 +145,35 @@ def probe_litellm_connection(
             if isinstance(entry, dict) and entry.get("id")
         ]
         return LiteLLMProbeResult(ok=True, models=models)
-    except httpx.HTTPStatusError as e:
+    except httpx.HTTPStatusError as error:
+        # A gateway can echo credentials or other sensitive data in its body.
+        # Report the status and a useful category, never the response content.
+        status = error.response.status_code
+        messages = {
+            401: _("Gateway authentication failed. Check the API key."),
+            403: _("The gateway denied access to the model list."),
+            404: _("Model list not found. Check the gateway base URL."),
+            429: _("The gateway rate limit was reached. Try again later."),
+        }
+        message = messages.get(status)
+        if message is None:
+            message = (
+                _("The gateway encountered an error. Try again later.")
+                if status >= 500
+                else _("The gateway rejected the model list request.")
+            )
+        return LiteLLMProbeResult(ok=False, error=f"HTTP {status}: {message}")
+    except httpx.TimeoutException:
+        return LiteLLMProbeResult(ok=False, error=_("The gateway request timed out."))
+    except httpx.ConnectError:
         return LiteLLMProbeResult(
-            ok=False, error=f"HTTP {e.response.status_code}: {e.response.text[:200]}"
+            ok=False,
+            error=_("Could not connect to the gateway. Check the network and TLS settings."),
         )
-    except Exception as e:
-        return LiteLLMProbeResult(ok=False, error=f"{type(e).__name__}: {e}")
+    except httpx.RequestError:
+        return LiteLLMProbeResult(ok=False, error=_("The gateway request failed."))
+    except Exception:
+        # Exception text can also contain request data; never return it to users.
+        return LiteLLMProbeResult(
+            ok=False, error=_("Could not read the gateway model list.")
+        )

@@ -1,15 +1,21 @@
 """
-Constants for SyftBox storage integration.
+Storage backend choices. With the optional ``syftbox-connect`` package installed
+these are re-exported from ``syftbox_connect.storage.constants``; without it the
+same choices are defined here so models and migrations still load.
 """
-from django.db import models
-from django.utils.translation import gettext_lazy as _
 
+try:
+    from syftbox_connect.storage.constants import (  # noqa: F401
+        DEFAULT_FILE_PERMISSIONS,
+        DEFAULT_OWNER_PERMISSIONS,
+        StorageBackendChoice,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "syftbox_connect":
+        raise
+    from django.db import models
+    from django.utils.translation import gettext_lazy as _
 
-class StorageBackendChoice(models.IntegerChoices):
-    """Choices for file storage backends."""
-    LOCAL = 1, _("Local FileSystem")
-    SYFTBOX = 2, _("SyftBox Distributed Storage")
-
-
-DEFAULT_FILE_PERMISSIONS = ['read']
-DEFAULT_OWNER_PERMISSIONS = ['admin', 'read', 'write', 'create']
+    class StorageBackendChoice(models.IntegerChoices):
+        LOCAL = 1, _("Local FileSystem")
+        SYFTBOX = 2, _("SyftBox Distributed Storage")

@@ -10,14 +10,18 @@ from typing import AsyncGenerator, Dict, List, Optional, Tuple, Type, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
+from asgiref.sync import sync_to_async
+from django.db import DatabaseError
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
+from billing.gateway_report import parse_gateway_key_report, record_gateway_key_report
 from conversations.models import LLM
 from core.services.api_key_service import get_provider_api_key
 from core.services.dtos.stream_event_dto import LLMStreamEvent
 from core.services.llm_utils import (
     OpenAIErrorHandler,
+    OpenAIMessageFormatter,
     OpenAIStreamProcessor,
     OpenAIUsageExtractor,
     OpenAIVisionHandler,
@@ -25,6 +29,7 @@ from core.services.llm_utils import (
     StreamAggregator,
 )
 from core.services.model_capabilities import ModelCapabilities
+from core.services.model_identity import GatewayWebSearch, gateway_web_search
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +52,12 @@ OPENAI_CHAT_PARAMS = frozenset(
         "tools",
         "tool_choice",
         "response_format",
+        "user",
+        "web_search_options",
     }
 )
+
+WEB_SEARCH_TOOL = {"type": "web_search"}
 
 
 class CustomLLMService:
@@ -59,6 +68,8 @@ class CustomLLMService:
         llm: LLM,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
+        litellm_key_id: Optional[str] = None,
+        gateway_user: Optional[str] = None,
     ):
         """
         Initialize Custom LLM service with OpenAI-compatible endpoint.
@@ -69,6 +80,10 @@ class CustomLLMService:
             base_url: Endpoint override. LiteLLM dispatch passes the proxy URL
                 from the wallet, since a synthetic model carries no base_url
                 of its own.
+            litellm_key_id: LiteLLM key this call bills to; the gateway's spend
+                report in each response is recorded against it.
+            gateway_user: End-user id sent as the OpenAI ``user`` field so the
+                gateway attributes spend per DARE user.
         """
         endpoint = base_url or llm.base_url
         if not endpoint:
@@ -81,25 +96,36 @@ class CustomLLMService:
         if api_key is None:
             api_key = get_provider_api_key(llm.provider)
 
-        # Initialize OpenAI client with custom base URL
-        # SPIN has a publicly trusted certificate; validate it before sending
-        # each user's personal key. Other custom endpoints retain their
-        # existing transport setting until their certificates are verified.
+        # Keep GT's SPIN transport policy and upstream gateway attribution.
         parsed_endpoint = urlsplit(endpoint)
-        verify_tls = parsed_endpoint.hostname == "spin.pace.gatech.edu"
+        dns_dots = str.maketrans({"。": ".", "．": ".", "｡": "."})
+        hostname = (parsed_endpoint.hostname or "").translate(dns_dots).rstrip(".")
+        verify_tls = hostname == "spin.pace.gatech.edu"
         if verify_tls and parsed_endpoint.scheme != "https":
             raise ValueError("The SPIN connection must use HTTPS.")
+        if verify_tls:
+            # Canonicalize DNS separators and the root dot for TLS matching.
+            userinfo, at, hostport = parsed_endpoint.netloc.rpartition("@")
+            host, colon, port = hostport.partition(":")
+            endpoint = parsed_endpoint._replace(
+                netloc=f"{userinfo}{at}{host.translate(dns_dots).rstrip('.')}{colon}{port}"
+            ).geturl()
+        self.litellm_key_id = litellm_key_id
+        self.gateway_user = gateway_user
+        event_hooks = (
+            {"response": [self._record_gateway_report]} if litellm_key_id else {}
+        )
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url=endpoint,
-            http_client=httpx.AsyncClient(verify=verify_tls),
+            http_client=httpx.AsyncClient(verify=verify_tls, event_hooks=event_hooks),
         )
         self.model = llm.identifier
         self.is_reasoning = llm.is_reasoning
         self.base_url = endpoint
         self.capabilities = ModelCapabilities.from_llm(llm)
 
-        logger.info(f"Initialized CustomLLMService for {llm.name} at {endpoint}")
+        logger.info("Initialized CustomLLMService")
 
     async def stream_chat_completion(
         self,
@@ -124,20 +150,26 @@ class CustomLLMService:
             LLMStreamEvent
         """
         try:
-            # Prepare messages with vision if needed
             prepared_messages = self._prepare_messages(messages, images)
+            search = self._web_search_route(tools)
+            function_tools = [t for t in tools or [] if t != WEB_SEARCH_TOOL] or None
 
-            # Stream chat completions
-            response = await self._stream_chat_completions(
-                prepared_messages,
-                max_tokens,
-                temperature,
-                effort,
-                tools,
-            )
+            if search == GatewayWebSearch.RESPONSES:
+                response = await self._stream_responses(
+                    prepared_messages, max_tokens, temperature, tools
+                )
+                processor = OpenAIStreamProcessor.process_responses_api_stream
+            else:
+                response = await self._stream_chat_completions(
+                    prepared_messages,
+                    max_tokens,
+                    temperature,
+                    effort,
+                    function_tools,
+                    web_search=search == GatewayWebSearch.CHAT_OPTIONS,
+                )
+                processor = OpenAIStreamProcessor.process_chat_completion_stream
 
-            # Process and yield stream events
-            processor = OpenAIStreamProcessor.process_chat_completion_stream
             async for event in processor(response):
                 yield event
 
@@ -189,10 +221,7 @@ class CustomLLMService:
         """
         response_format = SchemaTransformer.transform_for_openai(structured_spec)
         if not response_format:
-            logger.warning(
-                "No response_format for spec %s; falling back to streaming.",
-                structured_spec,
-            )
+            logger.warning("No response_format available; falling back to streaming.")
             stream = self.stream_chat_completion(messages, max_tokens)
             return await StreamAggregator.aggregate_stream(stream)
 
@@ -200,6 +229,7 @@ class CustomLLMService:
             "model": self.model,
             "messages": messages,
             "response_format": response_format,
+            **self._attribution(),
         }
         if self.is_reasoning:
             params["max_completion_tokens"] = max_tokens
@@ -233,6 +263,7 @@ class CustomLLMService:
             "model": self.model,
             "messages": messages,
             "response_format": response_model,
+            **self._attribution(),
         }
         if self.is_reasoning:
             params["max_completion_tokens"] = max_tokens
@@ -264,6 +295,22 @@ class CustomLLMService:
 
     # ==================== Private Methods ====================
 
+    def _attribution(self) -> Dict[str, str]:
+        return {"user": self.gateway_user} if self.gateway_user else {}
+
+    async def _record_gateway_report(self, response: httpx.Response) -> None:
+        report = parse_gateway_key_report(response.headers)
+        if report is None:
+            return
+        try:
+            await sync_to_async(record_gateway_key_report)(self.litellm_key_id, report)
+        except DatabaseError:
+            # The call has already been paid for; losing one reconciliation
+            # sample must not fail the user's reply.
+            logger.exception(
+                "Could not record gateway spend for LiteLLM key %s", self.litellm_key_id
+            )
+
     def _prepare_messages(
         self, messages: List[Dict], images: Optional[List[Dict]]
     ) -> List[Dict]:
@@ -284,6 +331,32 @@ class CustomLLMService:
         # Use OpenAI's vision handler format
         return OpenAIVisionHandler.add_images_to_messages(messages, images)
 
+    def _web_search_route(self, tools: Optional[List[Dict]]) -> Optional[str]:
+        """How this turn searches, if it asked to; only LiteLLM gateways search."""
+        if not self.litellm_key_id or WEB_SEARCH_TOOL not in (tools or []):
+            return None
+        return gateway_web_search(self.model)
+
+    async def _stream_responses(
+        self,
+        messages: List[Dict],
+        max_tokens: int,
+        temperature: float,
+        tools: List[Dict],
+    ):
+        """Stream through /v1/responses, the only gateway surface where GPT searches."""
+        params = {
+            "model": self.model,
+            "input": OpenAIMessageFormatter.format_for_responses_api(messages),
+            "max_output_tokens": max_tokens,
+            "tools": OpenAIMessageFormatter.format_tools_for_responses_api(tools),
+            "stream": True,
+            **self._attribution(),
+        }
+        if self.capabilities.supports_temperature:
+            params["temperature"] = temperature
+        return await self.client.responses.create(**params)
+
     async def _stream_chat_completions(
         self,
         messages: List[Dict[str, str]],
@@ -291,6 +364,7 @@ class CustomLLMService:
         temperature: float,
         effort: Optional[str],
         tools: Optional[List[Dict]] = None,
+        web_search: bool = False,
     ):
         """
         Stream using Chat Completions API.
@@ -310,6 +384,8 @@ class CustomLLMService:
             effort,
             tools,
         )
+        if web_search:
+            kwargs["web_search_options"] = {}
 
         return await self.client.chat.completions.create(**kwargs)
 
@@ -337,6 +413,7 @@ class CustomLLMService:
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
+            **self._attribution(),
         }
 
         # Reasoning models rename the token ceiling and reject sampling
@@ -377,10 +454,5 @@ class CustomLLMService:
 
     @staticmethod
     def get_web_search_tool() -> Dict:
-        """
-        Web search tool for custom endpoints.
-
-        Note: Most custom endpoints don't support web search.
-        Returns empty dict to indicate no web search support.
-        """
-        return {}
+        """Marker asking for web search; the gateway route is chosen per model."""
+        return dict(WEB_SEARCH_TOOL)

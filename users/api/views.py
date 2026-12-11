@@ -4,12 +4,15 @@ import uuid
 
 from allauth.account import app_settings as allauth_account_settings
 from allauth.account.models import EmailAddress
-from dj_rest_auth.registration.views import VerifyEmailView
+from dj_rest_auth.registration.views import (
+    RegisterView,
+    ResendEmailVerificationView,
+    VerifyEmailView,
+)
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.core.files.storage import default_storage
-from django.db.models import Sum
 from django.http import Http404
 from django.utils import timezone
 from django_rq import enqueue, get_queue
@@ -18,7 +21,6 @@ from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from billing.constants import TransactionTypeChoice
 from billing.models import Transaction
@@ -41,10 +43,36 @@ from users.services.account_deletion_service import (
     AccountDeletionBlocked,
     AccountDeletionService,
 )
+from users.services.stats_service import get_user_stats
+from users.sso import tokens_for
 
 User = get_user_model()
 
 logger = logging.getLogger(__name__)
+
+
+class CustomRegisterView(RegisterView):
+    """Tells the client whether the verification email can actually be delivered."""
+
+    def get_response_data(self, user):
+        data = super().get_response_data(user)
+        if (
+            allauth_account_settings.EMAIL_VERIFICATION
+            == allauth_account_settings.EmailVerificationMethod.MANDATORY
+        ):
+            configured = getattr(settings, "EMAIL_DELIVERY_CONFIGURED", None)
+            if isinstance(configured, bool):
+                data["email_delivery_configured"] = configured
+        return data
+
+
+class CustomResendEmailVerificationView(ResendEmailVerificationView):
+    def create(self, request, *args, **kwargs):
+        response = super().create(request, *args, **kwargs)
+        configured = getattr(settings, "EMAIL_DELIVERY_CONFIGURED", None)
+        if isinstance(configured, bool):
+            response.data["email_delivery_configured"] = configured
+        return response
 
 
 class CustomVerifyEmailView(VerifyEmailView):
@@ -119,8 +147,8 @@ class CustomVerifyEmailView(VerifyEmailView):
         # Only generate JWT tokens for DARE users (auto-login)
         # Socratic Bots users will be redirected to their frontend where these tokens wouldn't be accessible
         if user.auth_source == AuthSourceChoice.DARE and user.is_active:
-            refresh = RefreshToken.for_user(user)
-            response_data["access"] = str(refresh.access_token)
+            refresh, access = tokens_for(user)
+            response_data["access"] = str(access)
             response_data["refresh"] = str(refresh)
 
         return Response(response_data, status=status.HTTP_200_OK)
@@ -129,50 +157,7 @@ class CustomVerifyEmailView(VerifyEmailView):
 class UserStatsView(APIView):
 
     def get(self, request, *args, **kwargs):
-        user = request.user
-
-        prompt_count = Prompt.active_objects.filter(user=user).count()
-
-        file_count = File.active_objects.filter(user=user).count()
-
-        conversation_count = Conversation.active_objects.filter(user=user).count()
-
-        message_count = Message.active_objects.filter(conversation__user=user).count()
-
-        ai_message_count = Message.active_objects.filter(
-            conversation__user=user, sender_type=SenderType.AI_ASSISTANT
-        ).count()
-
-        tagged_files_count = File.active_objects.filter(
-            user=user, tags__isnull=False
-        ).count()
-
-        # Every debited call, including proxy-routed ones. Those carry no
-        # ``llm`` row, and filtering them out here understated the token
-        # counts for anyone on a LiteLLM key. Tokens are a count, not money —
-        # unlike cost, they are the same quantity whoever paid for the call.
-        token_stats = Transaction.objects.filter(
-            user=user,
-            type=TransactionTypeChoice.DEBIT,
-        ).aggregate(
-            total_input_tokens=Sum("input_tokens"),
-            total_output_tokens=Sum("output_tokens"),
-        )
-
-        stats = {
-            "prompt_count": prompt_count,
-            "file_count": file_count,
-            "conversation_count": conversation_count,
-            "message_count": message_count,
-            "ai_message_count": ai_message_count,
-            "tagged_files_count": tagged_files_count,
-            "total_input_tokens": token_stats["total_input_tokens"] or 0,
-            "total_output_tokens": token_stats["total_output_tokens"] or 0,
-            "total_tokens": (token_stats["total_input_tokens"] or 0)
-            + (token_stats["total_output_tokens"] or 0),
-        }
-
-        return Response(stats, status=status.HTTP_200_OK)
+        return Response(get_user_stats(request.user), status=status.HTTP_200_OK)
 
 
 class VectorDBViewSet(viewsets.ViewSet):
@@ -586,8 +571,8 @@ class InternalSetRoleView(APIView):
 class InternalAccessCodeSyncView(APIView):
     """
     Endpoint for inter-service communication.
-    Allows SocraticBooks backend to create/update/deactivate AccessCodeGroups
-    when subscription codes are saved in SocraticBooks.
+    Allows Socratic Bots backend to create/update/deactivate AccessCodeGroups
+    when subscription codes are saved in Socratic Bots.
 
     Authenticated via JWT token (same token used for all DARE API calls).
 
@@ -673,7 +658,7 @@ class InternalAccessCodeSyncView(APIView):
 
 class InternalVoiceAccessCodeView(APIView):
     """
-    Service-to-service endpoint for SocraticBooks voice-assignment access codes.
+    Service-to-service endpoint for Socratic Bots voice-assignment access codes.
 
     A voice assignment code is registered here as a RESEARCHER access-code group so
     that DARE's normal registration path assigns the role. Groups provisioned by
@@ -734,7 +719,7 @@ class InternalVoiceAccessCodeView(APIView):
                 "max_capacity": VOICE_ACCESS_CODE_CAPACITY,
                 "default_role": RoleChoice.RESEARCHER,
                 "provisioned_by": AccessCodeProvisionerChoice.SOCRATIC_VOICE,
-                "notes": "SocraticBooks voice assignment code (managed by SocraticBooks)",
+                "notes": "Socratic Bots voice assignment code (managed by Socratic Bots)",
             },
         )
         if group.provisioned_by != AccessCodeProvisionerChoice.SOCRATIC_VOICE:

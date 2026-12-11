@@ -37,7 +37,7 @@ class LLMDeletionError(RuntimeError):
 
 
 class LLMDeletionIntegrationError(LLMDeletionError):
-    """Raised when SocraticBooks is configured but cannot be synchronized."""
+    """Raised when Socratic Bots is configured but cannot be synchronized."""
 
 
 class LLMDeletionConflictError(LLMDeletionError):
@@ -98,7 +98,7 @@ class LLMDeletionSnapshot:
                     "id": agent.pk,
                     "name": agent.name,
                     "owner_email": agent.user.email,
-                    "action_url": "/agents",
+                    "action_url": "/templates/agents",
                 }
                 for agent in self.agents
             ],
@@ -202,7 +202,7 @@ class LLMDeletionService:
         model: LLM,
         options: LLMDeletionOptions,
     ) -> LLMDeletionResult:
-        """Delete locally, synchronize SocraticBooks, and notify dependents."""
+        """Delete locally, synchronize Socratic Bots, and notify dependents."""
         snapshot = cls.preview(model)
         model_id = model.pk
         model_name = model.name
@@ -212,7 +212,7 @@ class LLMDeletionService:
                 locked_model = LLM.objects.select_for_update().get(pk=model_id)
 
                 # Complete every local write before the external mutation. This
-                # guarantees an FK or notification failure cannot alter SocraticBooks.
+                # guarantees an FK or notification failure cannot alter Socratic Bots.
                 locked_model.delete()
 
                 notified = (0, 0, 0)
@@ -330,7 +330,7 @@ class LLMDeletionService:
                     delivery_type=NotificationDeliveryType.PANEL,
                     category=NotificationCategory.WARNING,
                     action_type=NotificationAction.NAVIGATE,
-                    action_url="/agents",
+                    action_url="/templates/agents",
                     source=AuthSourceChoice.DARE,
                 )
             )
@@ -448,7 +448,7 @@ class LLMDeletionService:
                     delivery_type=NotificationDeliveryType.PANEL,
                     category=NotificationCategory.WARNING,
                     action_type=NotificationAction.NAVIGATE,
-                    action_url="/agents",
+                    action_url="/templates/agents",
                     source=AuthSourceChoice.DARE,
                 )
             )

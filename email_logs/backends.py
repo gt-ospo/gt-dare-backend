@@ -57,7 +57,7 @@ class LoggingEmailBackendMixin:
                 email_log.status = "FAILED"
                 email_log.error_message = (
                     "Mail provider failure"
-                    if getattr(message, "dare_sensitive", False)
+                    if getattr(message, "dare_sensitive", False) or message.bcc
                     else str(e)
                 )
             finally:
@@ -118,7 +118,7 @@ class LoggingResendEmailBackend(LoggingEmailBackendMixin, BaseEmailBackend):
                 email_log.status = "FAILED"
                 email_log.error_message = (
                     "Mail provider failure"
-                    if getattr(message, "dare_sensitive", False)
+                    if getattr(message, "dare_sensitive", False) or message.bcc
                     else str(e)
                 )
             finally:
