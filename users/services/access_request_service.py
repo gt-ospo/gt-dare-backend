@@ -4,7 +4,6 @@ import logging
 import secrets
 import uuid
 from datetime import timedelta
-from functools import partial
 from smtplib import SMTPException
 from urllib.parse import urljoin, urlsplit
 
@@ -117,7 +116,17 @@ def queue_delivery(access_request, kind, recipient, reviewer=None):
         defaults={"reviewer": reviewer},
     )
     if created:
-        transaction.on_commit(partial(deliver, delivery.pk), robust=True)
+        delivery_id = delivery.pk
+
+        def deliver_after_commit():
+            try:
+                deliver(delivery_id)
+            except Exception:
+                # Provider exceptions can contain private data; keep the
+                # delivery record available for the existing retry action.
+                logger.error("Access request delivery %s failed unexpectedly", delivery_id)
+
+        transaction.on_commit(deliver_after_commit, robust=True)
     return delivery
 
 
