@@ -5,6 +5,7 @@ import os
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.db.models import BooleanField, Count, Exists, OuterRef, Prefetch, Q, Value
 from django.db.models.functions import Lower
 from django.http import FileResponse, Http404, HttpResponse
@@ -40,13 +41,7 @@ from core.services.vision_model_service import (
     resolve_vision_model,
     select_vision_model,
 )
-from core.storage.backends import SyftBoxStorage
 from core.storage.constants import StorageBackendChoice
-from core.storage.permission_service import SyftBoxPermissionService
-from syftbox.services.syftbox_file_service import SyftBoxFileService
-from syftbox.services.syftbox_permission_service import (
-    SyftBoxPermissionService as SyftBoxApiPermissionService,
-)
 
 from ..constants import ALLOWED_FILES, FileStatus
 from ..models import DocumentChunk, File, FileShare, Folder, Tag
@@ -68,13 +63,31 @@ from ..services.document_reprocessing_service import (
 )
 from ..services.spin_embedding_connections import personal_spin_connections
 from ..services.spin_index_deletion import SpinIndexDeletionError
+from ..services.trash_service import (
+    deleted_files,
+    move_to_trash,
+    purge_files,
+    restore_files,
+)
+from ..services.library_service import (
+    LibraryItemNotFound,
+    add_tags_to_files,
+    remove_tags_from_files,
+    search_file_contents,
+)
 from .serializers import (
+    DeletedFileSerializer,
+    FileIdsSerializer,
+    BulkTagSerializer,
+    ContentMatchSerializer,
+    ContentSearchQuerySerializer,
     DocumentOcrApprovalSerializer,
     FileProcessingJourneySerializer,
     FileReprocessingSerializer,
     FileSerializer,
     FileShareSerializer,
     FileStructureSerializer,
+    FileTagsSerializer,
     FileUploadOptionsSerializer,
     FileUploadEmbeddingPolicySerializer,
     FolderSerializer,
@@ -82,6 +95,15 @@ from .serializers import (
     VisionModelCandidateSerializer,
     VisionModelSelectionSerializer,
 )
+
+# Existing SyftBox-backed records may remain when the optional package is absent.
+if settings.SYFTBOX_INSTALLED:
+    from core.storage.backends import SyftBoxStorage
+    from core.storage.permission_service import SyftBoxPermissionService
+    from syftbox.services.syftbox_file_service import SyftBoxFileService
+    from syftbox.services.syftbox_permission_service import (
+        SyftBoxPermissionService as SyftBoxApiPermissionService,
+    )
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -136,7 +158,7 @@ class FileViewSet(viewsets.ModelViewSet):
                     FileShare.objects.filter(file=OuterRef("pk"), shared_with=None)
                 ),
             )
-            .order_by(Lower("name"))
+            .order_by(Lower("name"), "id")
         )
 
     def create(self, request):
@@ -344,6 +366,59 @@ class FileViewSet(viewsets.ModelViewSet):
                 {"status": "Files removed from all folders"}, status=status.HTTP_200_OK
             )
 
+    @action(detail=False, methods=["post"], url_path="organize-folders")
+    def organize_folders(self, request):
+        """Add files to a folder, optionally moving them out of one source."""
+
+        class OrganizeRequest(serializers.Serializer):
+            fileIds = serializers.ListField(
+                child=serializers.IntegerField(min_value=1), allow_empty=False
+            )
+            folderId = serializers.IntegerField(min_value=1)
+            sourceFolderId = serializers.IntegerField(min_value=1, allow_null=True)
+
+        serializer = OrganizeRequest(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        file_ids = set(data["fileIds"])
+        source_id = data["sourceFolderId"]
+        target_id = data["folderId"]
+        with transaction.atomic():
+            folder_ids = {target_id}
+            if source_id is not None:
+                folder_ids.add(source_id)
+            folders = {
+                folder.pk: folder
+                for folder in Folder.objects.select_for_update()
+                .filter(user=request.user, pk__in=folder_ids)
+                .order_by("pk")
+            }
+            if set(folders) != folder_ids:
+                return Response({"error": "Folder not found."}, status=404)
+            files = list(
+                File.active_objects.select_for_update()
+                .filter(user=request.user, pk__in=file_ids)
+                .order_by("pk")
+            )
+            if {file.pk for file in files} != file_ids:
+                return Response({"error": "File not found."}, status=404)
+            if source_id is not None:
+                source = folders[source_id]
+                present = set(
+                    source.files.filter(pk__in=file_ids).values_list("pk", flat=True)
+                )
+                if present != file_ids:
+                    return Response(
+                        {"error": "The selection has changed. Refresh and try again."},
+                        status=409,
+                    )
+                if source_id == target_id:
+                    return Response({"status": "Files already in this folder."})
+            folders[target_id].files.add(*files)
+            if source_id is not None:
+                source.files.remove(*files)
+        return Response({"status": "Files organized successfully."})
+
     @action(detail=False, methods=["get"], url_path="by-owner/(?P<owner_id>[^/.]+)")
     def get_files_by_owner(self, request, owner_id=None):
         """
@@ -397,7 +472,8 @@ class FileViewSet(viewsets.ModelViewSet):
     )
     def bulk_delete(self, request):
         """
-        Bulk delete multiple files using DRF's built-in delete method for each file.
+        Permanently delete many files (Socratic Bots relies on this).
+        DARE moves files to Recently deleted with ``trash`` instead.
         Expected payload: {"fileIds": [1, 2, 3, ...]}
         """
         file_ids = request.data.get("fileIds", [])
@@ -455,6 +531,91 @@ class FileViewSet(viewsets.ModelViewSet):
             status=(status.HTTP_503_SERVICE_UNAVAILABLE if spin_cleanup_failed else status.HTTP_200_OK),
         )
 
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="trash",
+        parser_classes=[CamelCaseJSONParser],
+    )
+    def trash(self, request):
+        """Move files to Recently deleted: {"fileIds": [...]}."""
+        body = FileIdsSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        moved = move_to_trash(request.user, body.validated_data["file_ids"])
+        return Response({"deleted": moved})
+
+    @action(detail=False, methods=["get"], url_path="deleted")
+    def deleted(self, request):
+        """The user's soft-deleted files, most recently deleted first."""
+        page = self.paginate_queryset(deleted_files(request.user))
+        return self.get_paginated_response(DeletedFileSerializer(page, many=True).data)
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="restore",
+        parser_classes=[CamelCaseJSONParser],
+    )
+    def restore(self, request):
+        """Bring soft-deleted files back: {"fileIds": [...]}."""
+        body = FileIdsSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        restored = restore_files(request.user, body.validated_data["file_ids"])
+        return Response({"restored": restored})
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="purge",
+        parser_classes=[CamelCaseJSONParser],
+    )
+    def purge(self, request):
+        """Permanently delete soft-deleted files: {"fileIds": [...]}."""
+        body = FileIdsSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        deleted = purge_files(request.user, body.validated_data["file_ids"])
+        return Response({"deleted": deleted})
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="bulk-tags",
+        parser_classes=[CamelCaseJSONParser],
+    )
+    def bulk_tags(self, request):
+        """Add tags to many files at once: {"fileIds": [...], "tagIds": [...]}."""
+        serializer = BulkTagSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            files = add_tags_to_files(request.user, **serializer.validated_data)
+        except LibraryItemNotFound:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return Response({"files": FileTagsSerializer(files, many=True).data})
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="bulk-untag",
+        parser_classes=[CamelCaseJSONParser],
+    )
+    def bulk_untag(self, request):
+        """Remove tags from many files at once: {"fileIds": [...], "tagIds": [...]}."""
+        serializer = BulkTagSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            files = remove_tags_from_files(request.user, **serializer.validated_data)
+        except LibraryItemNotFound:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return Response({"files": FileTagsSerializer(files, many=True).data})
+
+    @action(detail=False, methods=["get"], url_path="content-search")
+    def content_search(self, request):
+        """Files whose text contains `q`, with the first matching passage."""
+        serializer = ContentSearchQuerySerializer(data=request.query_params)
+        serializer.is_valid(raise_exception=True)
+        matches = search_file_contents(request.user, serializer.validated_data["q"])
+        return Response({"results": ContentMatchSerializer(matches, many=True).data})
+
     # -------------------------------------------------------------------------
     # SyftBox File Sharing Actions
     # -------------------------------------------------------------------------
@@ -477,9 +638,14 @@ class FileViewSet(viewsets.ModelViewSet):
 
     def _get_import_access_token(self, request, is_publicly_shared):
         """Resolve SyftBox token for import reads."""
+        # Through the package's resolver so credentials come from
+        # SyftBoxAccount, falling back to the legacy columns on these models
+        # for any identity not yet backfilled.
+        from syftbox_connect.credentials import access_token_for
+
         if is_publicly_shared:
-            return DareConfig.active_objects.first().access_token
-        return request.user.access_token
+            return access_token_for(DareConfig.active_objects.first().project_email)
+        return access_token_for(request.user.email)
 
     @action(
         detail=True,
@@ -503,6 +669,12 @@ class FileViewSet(viewsets.ModelViewSet):
 
     def _share_with_user(self, request, pk):
         file_obj = self.get_object()
+
+        if file_obj.storage_backend == StorageBackendChoice.SYFTBOX and not settings.SYFTBOX_INSTALLED:
+            return Response(
+                {"error": "SyftBox storage is currently unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         if file_obj.storage_backend != StorageBackendChoice.SYFTBOX:
             return Response(
@@ -563,6 +735,12 @@ class FileViewSet(viewsets.ModelViewSet):
     def _unshare_from_user(self, request, pk):
         file_obj = self.get_object()
 
+        if file_obj.storage_backend == StorageBackendChoice.SYFTBOX and not settings.SYFTBOX_INSTALLED:
+            return Response(
+                {"error": "SyftBox storage is currently unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         email = request.data.get("email")
         if not email:
             return Response(
@@ -622,6 +800,12 @@ class FileViewSet(viewsets.ModelViewSet):
         Response: Full updated file object with is_shared_by_me and is_shared_publicly.
         """
         file_obj = self.get_object()
+
+        if file_obj.storage_backend == StorageBackendChoice.SYFTBOX and not settings.SYFTBOX_INSTALLED:
+            return Response(
+                {"error": "SyftBox storage is currently unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         if file_obj.storage_backend != StorageBackendChoice.SYFTBOX:
             return Response(
@@ -948,6 +1132,12 @@ class FileViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if not settings.SYFTBOX_INSTALLED:
+            return Response(
+                {"error": "SyftBox storage is currently unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         try:
             original = File.active_objects.get(pk=pk)
         except File.DoesNotExist:
@@ -1042,6 +1232,34 @@ class FileViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
+# Types a browser renders without running code. Anything else (HTML, SVG, XML,
+# scripts) could execute as DARE if opened, so it is sent as plain text.
+INLINE_CONTENT_TYPES = {
+    "application/pdf",
+    "application/json",
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+}
+_ACTIVE_CONTENT_MARKERS = ("html", "xml", "svg", "javascript", "ecmascript")
+
+
+def viewable_content_type(content_type: str) -> tuple[str, bool]:
+    """The type to serve a stored file as, and whether it may open inline."""
+    if content_type in INLINE_CONTENT_TYPES or content_type.startswith(
+        ("audio/", "video/")
+    ):
+        return content_type, True
+    if any(marker in content_type for marker in _ACTIVE_CONTENT_MARKERS):
+        return "text/plain", False
+    return content_type, False
+
+
 class FileViewAPIView(APIView):
     permission_classes = [IsAuthenticated, IsOwner]
 
@@ -1101,19 +1319,18 @@ class FileViewAPIView(APIView):
             except Exception as exc:
                 raise FileNotFoundError("File not found in storage") from exc
 
-            # Create file response
+            content_type, inline = viewable_content_type(content_type)
             response = FileResponse(
-                file_obj.file, content_type=content_type, as_attachment=False
+                file_obj.file,
+                content_type=content_type,
+                as_attachment=not inline,
+                filename=file_obj.name or os.path.basename(file_name),
             )
 
             # Set CORS headers
             response["Access-Control-Allow-Origin"] = "*"
             response["Access-Control-Allow-Methods"] = "GET"
             response["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-
-            # Set filename
-            filename = file_obj.name or os.path.basename(file_name)
-            response["Content-Disposition"] = f'inline; filename="{filename}"'
 
             return response
 
@@ -1216,7 +1433,7 @@ class FolderViewSet(viewsets.ModelViewSet):
 
         if not uploaded_files:
             folder = Folder.objects.create(name=folder_name, user=request.user)
-            serializer = self.get_serializer(folder)
+            serializer = self.get_serializer(self.get_queryset().get(pk=folder.pk))
             return Response(serializer.data, status=status.HTTP_201_CREATED)
 
         options = FileUploadEmbeddingPolicySerializer(
@@ -1236,7 +1453,7 @@ class FolderViewSet(viewsets.ModelViewSet):
             folder, file_instances = FileUploadService.upload_folder_with_files(
                 folder_name, uploaded_files, file_names, request.user, tag_ids
             )
-            serializer = self.get_serializer(folder)
+            serializer = self.get_serializer(self.get_queryset().get(pk=folder.pk))
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         except ValueError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -1282,7 +1499,7 @@ class InternalFileUploadView(APIView):
     """
     Internal endpoint for inter-service file upload.
 
-    Allows socraticbooks-backend to upload files on behalf of users without
+    Allows socraticbots-backend to upload files on behalf of users without
     requiring a user JWT token. Used for webhook-triggered transcript uploads.
 
     Authenticated via X-Internal-Key header (shared secret).

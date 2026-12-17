@@ -4,7 +4,7 @@ from typing import AsyncGenerator, Dict, Optional, Tuple
 from channels.db import database_sync_to_async
 
 # Correctly map sender roles using the shared enum
-from conversations.constants import SenderType
+from conversations.constants import SOCRATIC_HISTORY_LIMIT, SenderType
 from conversations.models import LLM, Conversation, LearningProgressAssessment, Message
 from core.services.llm_service import AIService, LLMService
 
@@ -26,7 +26,7 @@ class LearningProgressService:
         llm: LLM = None,
         max_tokens: int = 32000,
         temperature: float = 0.7,
-        conversation_history_limit: int = 80,
+        history_limit: int = SOCRATIC_HISTORY_LIMIT,
         # New: include bot metadata for subject/topic/title
         bot_meta: Optional[Dict] = None,
         user: Optional[object] = None,
@@ -50,7 +50,7 @@ class LearningProgressService:
 
             # Get conversation history (following reference pattern)
             conversation_history = await self._get_conversation_history(
-                conversation, limit=conversation_history_limit
+                conversation, limit=history_limit
             )
 
             # Get latest previous assessment (following reference pattern)
@@ -90,7 +90,11 @@ If there is no current status, follow the system prompt to make a new status rep
                 {"role": "user", "content": user_message},
             ]
 
-            ai_service = await self._get_ai_service(llm, user=user)
+            ai_service = await self._get_ai_service(
+                llm,
+                user=user,
+                bot_id=conversation.bot_id if conversation is not None else None,
+            )
             event_stream = ai_service.stream_chat_completion(
                 messages=messages,
                 max_tokens=max_tokens,
@@ -122,15 +126,17 @@ If there is no current status, follow the system prompt to make a new status rep
         )
 
     async def _get_ai_service(
-        self, llm: LLM, user: Optional[object] = None
+        self,
+        llm: LLM,
+        user: Optional[object] = None,
+        bot_id: Optional[int] = None,
     ) -> AIService:
         """Return the provider-specific AI service for the given LLM.
 
-        Forwards ``user`` so the user's active wallet (DARE / BYO / LITELLM)
-        decides which key pays for the assessment call — pre-wallet-refactor
-        this always billed the system DARE wallet.
+        Forwards ``user`` and ``bot_id`` so the same wallet that pays for the
+        bot's replies decides which key pays for the assessment call.
         """
-        return await self.llm_service._get_ai_service(llm, user=user)
+        return await self.llm_service._get_ai_service(llm, user=user, bot_id=bot_id)
 
     @database_sync_to_async
     def _get_default_progress_llm(self) -> LLM:
@@ -148,20 +154,18 @@ If there is no current status, follow the system prompt to make a new status rep
 
     @database_sync_to_async
     def _get_conversation_history(
-        self, conversation: Conversation, limit: int = 20
+        self, conversation: Conversation, limit: int = SOCRATIC_HISTORY_LIMIT
     ) -> str:
-        """Get formatted conversation history as readable transcript."""
-        # Get messages in reverse chronological order (newest first)
+        """The latest ``limit`` messages (all when 0) as a chronological transcript."""
         messages = Message.active_objects.filter(conversation=conversation).order_by(
             "-created_at"
         )
-
-        if limit > 0:
-            messages = messages[:limit]  # Take most recent N messages
+        if limit:
+            messages = messages[:limit]
+        messages = list(reversed(messages))
         conversation_history = ""
-        if messages.exists():
-            # Reverse to get chronological order (oldest to newest) for the transcript
-            for msg in reversed(messages):
+        if messages:
+            for msg in messages:
                 role_name = (
                     "User" if msg.sender_type == SenderType.PLAYER else "Assistant"
                 )

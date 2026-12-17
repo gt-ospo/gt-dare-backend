@@ -41,7 +41,7 @@ class StreamFailureReportingTests(SimpleTestCase):
 
         async def stalled_round(*args):
             yield LLMStreamEvent.text_delta("Partial answer")
-            raise TimeoutError("The model stream was idle for 45 seconds")
+            raise TimeoutError("The model stream was idle for 120 seconds")
 
         with sentry_sdk.new_scope() as scope:
             scope.set_client(client)
@@ -62,7 +62,7 @@ class StreamFailureReportingTests(SimpleTestCase):
         self.assertEqual(events[0]["extra"]["stream_failure"], "timeout")
         self.assertEqual(events[0]["extra"]["turn_id"], "42")
         self.assertEqual(events[0]["extra"]["model"], "gemini-3.8-flash")
-        self.assertEqual(events[0]["extra"]["idle_timeout_seconds"], 45)
+        self.assertEqual(events[0]["extra"]["idle_timeout_seconds"], 120)
         self.assertTrue(events[0]["extra"]["has_partial_text"])
 
     async def test_terminal_empty_response_is_reported_and_finalized(self):
@@ -70,7 +70,9 @@ class StreamFailureReportingTests(SimpleTestCase):
             with self.subTest(tool_calls=tool_calls):
                 coordinator = MessageCoordinator.__new__(MessageCoordinator)
                 coordinator.user = None
-                coordinator.conversation = SimpleNamespace(id=1, bot_id=2)
+                coordinator.conversation = SimpleNamespace(
+                    id=1, bot_id=2, history_limit=0
+                )
                 coordinator.platform = "SocraticBots"
                 coordinator.send = AsyncMock()
                 coordinator.billing_service = None
@@ -85,6 +87,7 @@ class StreamFailureReportingTests(SimpleTestCase):
                 request = MagicMock()
                 request.requires_audio_transcription.return_value = False
                 request.requires_image_generation.return_value = False
+                request.context.history_limit = 0
                 message = SimpleNamespace(id=42, created_at=timezone.now())
                 with patch(
                     "conversations.services.message_coordinator.LLMQueryRequestBuilder.from_message_data",

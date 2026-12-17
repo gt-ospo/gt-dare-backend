@@ -15,11 +15,9 @@ with a single persistent connection model.
 
 import json
 import logging
-import jwt
 import base64
 from typing import Dict, Any, Optional, Set
 from asgiref.sync import sync_to_async
-from django.conf import settings
 from django.contrib.auth import get_user_model
 from core.utils.db import db_reconnect_on_stale
 import socketio
@@ -37,10 +35,11 @@ from conversations.services.message_validation_service import MessageValidationS
 from conversations.services.audio_transcription_service import AudioTranscriptionService
 from conversations.services.websocket_response_service import WebSocketResponseService
 from conversations.namespaces.utils import detect_platform_from_socketio_environ
+from users.sso import user_for_access_token
 from core.services.conversation_service import ConversationService
 
-User = get_user_model()
 logger = logging.getLogger(__name__)
+User = get_user_model()
 
 
 class ChatNamespace(socketio.AsyncNamespace):
@@ -71,7 +70,12 @@ class ChatNamespace(socketio.AsyncNamespace):
         if event not in {'connect', 'disconnect'} and args:
             session = self.sessions.get(args[0])
             if session and session.get('user'):
-                user = await self._get_user(session['user'].pk)
+                try:
+                    user = await sync_to_async(db_reconnect_on_stale)(
+                        User.objects.get, id=session['user'].pk
+                    )
+                except User.DoesNotExist:
+                    user = None
                 if not user or not user.is_active or user.is_deleted:
                     await sio.disconnect(args[0], namespace=self.namespace)
                     return {'error': 'Account inactive or unavailable'}
@@ -123,22 +127,9 @@ class ChatNamespace(socketio.AsyncNamespace):
 
     async def _connect_with_jwt(self, sid: str, environ: dict, token: str) -> bool:
         """Handle JWT-based authentication for authenticated users."""
-        # Decode and validate JWT
-        try:
-            decoded = jwt.decode(token, settings.SECRET_KEY, algorithms=['HS256'])
-        except jwt.ExpiredSignatureError:
-            raise socketio.exceptions.ConnectionRefusedError('Token expired')
-        except jwt.InvalidTokenError as e:
-            raise socketio.exceptions.ConnectionRefusedError(f'Invalid token: {str(e)}')
-
-        user_id = decoded.get('user_id')
-        if not user_id:
-            raise socketio.exceptions.ConnectionRefusedError('Invalid token: missing user_id')
-
-        # Fetch user from database
-        user = await self._get_user(user_id)
+        user = await self._get_user(token)
         if not user or not user.is_active or user.is_deleted:
-            raise socketio.exceptions.ConnectionRefusedError('Account inactive or unavailable')
+            raise socketio.exceptions.ConnectionRefusedError('Invalid or expired token')
 
         # Detect platform from Origin/Referer headers
         platform = detect_platform_from_socketio_environ(environ)
@@ -298,17 +289,22 @@ class ChatNamespace(socketio.AsyncNamespace):
             await sio.enter_room(sid, room_name, namespace='/chat')
             session['subscriptions'].add(conv_id)
 
-            # Create coordinator for this conversation
-            coordinator = MessageCoordinator(
-                conversation=conversation,
-                user=user,
-                platform=platform,
-                send_callback=self._create_send_callback(sid, conv_id),
-            )
-            self.coordinators[f"{sid}_{conv_id}"] = coordinator
+            # A coordinator still running a turn owns that turn's task; reuse it
+            # so Stop keeps working after the user switches chats and back.
+            coordinator_key = f"{sid}_{conv_id}"
+            coordinator = self.coordinators.get(coordinator_key)
+            if coordinator is None or not coordinator.active_generation_ids():
+                coordinator = MessageCoordinator(
+                    conversation=conversation,
+                    user=user,
+                    platform=platform,
+                    send_callback=self._create_send_callback(sid, conv_id),
+                )
+                self.coordinators[coordinator_key] = coordinator
 
             # Send conversation history
             await coordinator.send_conversation_history()
+            await coordinator.send_active_generations()
 
             # Send latest learning progress if applicable
             await coordinator.send_latest_learning_progress()
@@ -348,9 +344,12 @@ class ChatNamespace(socketio.AsyncNamespace):
             # Pause any in-progress artifacts
             await self._pause_conversation_artifacts(conv_id)
             
-            # Clean up coordinator
+            # Keep a coordinator that is still running a turn: the turn keeps
+            # streaming to the room, and re-subscribing must find its task.
             coordinator_key = f"{sid}_{conv_id}"
-            self.coordinators.pop(coordinator_key, None)
+            coordinator = self.coordinators.get(coordinator_key)
+            if coordinator is None or not coordinator.active_generation_ids():
+                self.coordinators.pop(coordinator_key, None)
             
             logger.info(f"Unsubscribed from conversation: conv_id={conv_id}")
             return {'success': True}
@@ -723,12 +722,9 @@ class ChatNamespace(socketio.AsyncNamespace):
         return send_callback
     
     @sync_to_async
-    def _get_user(self, user_id: int):
-        """Fetch user by ID; reconnects once if the thread-local connection is stale."""
-        try:
-            return db_reconnect_on_stale(User.objects.get, id=user_id)
-        except User.DoesNotExist:
-            return None
+    def _get_user(self, token: str):
+        """Reconnects once if the thread-local connection is stale."""
+        return db_reconnect_on_stale(user_for_access_token, token)
 
     async def _pause_conversation_artifacts(self, conv_id: str):
         """Pause all in-progress artifacts for a conversation."""

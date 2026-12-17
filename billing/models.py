@@ -26,6 +26,12 @@ from users.constants import AuthSourceChoice
 from users.models import AccessCodeGroup, User
 
 
+def validate_non_negative(instance, field_name):
+    value = getattr(instance, field_name)
+    if value is not None and value < 0:
+        raise ValidationError({field_name: _("This amount cannot be negative.")})
+
+
 class SystemRefillPolicy(TimeStampMixin):
     """
     Singleton holding the platform-wide default refill amount and period.
@@ -46,6 +52,17 @@ class SystemRefillPolicy(TimeStampMixin):
         verbose_name=_("Default Refill Period (days)"),
         help_text=_("Platform-wide default number of days between automatic refills."),
     )
+    refill_cap = models.DecimalField(
+        max_digits=10,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("Default Refill Cap (USD)"),
+        help_text=_(
+            "Scheduled refills top a wallet up to this balance and never past it. "
+            "Blank means the refill amount is the ceiling, so balances never stack."
+        ),
+    )
 
     class Meta:
         verbose_name = _("System Refill Policy")
@@ -60,6 +77,7 @@ class SystemRefillPolicy(TimeStampMixin):
             raise ValidationError(
                 {"refill_period_days": _("Refill period must be at least 1 day.")}
             )
+        validate_non_negative(self, "refill_cap")
 
     def save(self, *args, **kwargs):
         self.pk = 1
@@ -117,6 +135,29 @@ class GroupWallet(TimeStampMixin):
             "Days between automatic refills for members of this group. Null means inherit the system default."
         ),
     )
+    refill_cap = models.DecimalField(
+        max_digits=10,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("Group Refill Cap (USD)"),
+        help_text=_(
+            "Scheduled refills top each member up to this balance and never past it; "
+            "the group budget is charged only for what is added. Null means inherit "
+            "the system default."
+        ),
+    )
+    litellm_member_cap = models.DecimalField(
+        max_digits=10,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("LiteLLM Spend Limit per Member (USD)"),
+        help_text=_(
+            "Most each member may spend, in total, through this group's LiteLLM "
+            "keys. Measured at DARE's reference rates. Null means no limit."
+        ),
+    )
     is_active = models.BooleanField(
         default=True,
         verbose_name=_("Active"),
@@ -142,6 +183,8 @@ class GroupWallet(TimeStampMixin):
             raise ValidationError(
                 {"budget_balance": _("Budget balance cannot be negative.")}
             )
+        validate_non_negative(self, "refill_cap")
+        validate_non_negative(self, "litellm_member_cap")
 
     @property
     def display_budget(self):
@@ -187,6 +230,27 @@ class UserRefillOverride(TimeStampMixin):
             "Custom period between refills for this user. Null means inherit from group/system."
         ),
     )
+    refill_cap = models.DecimalField(
+        max_digits=10,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("Refill Cap (USD)"),
+        help_text=_(
+            "Custom balance ceiling for scheduled refills. Null means inherit from group/system."
+        ),
+    )
+    litellm_cap = models.DecimalField(
+        max_digits=10,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("LiteLLM Spend Limit (USD)"),
+        help_text=_(
+            "Custom limit on this user's total spend through their group's LiteLLM "
+            "keys. Null means inherit the group's per-member limit."
+        ),
+    )
     reason = models.CharField(
         max_length=255,
         blank=True,
@@ -216,6 +280,19 @@ class UserRefillOverride(TimeStampMixin):
             raise ValidationError(
                 {"refill_period_days": _("Refill period must be at least 1 day.")}
             )
+        validate_non_negative(self, "refill_cap")
+        validate_non_negative(self, "litellm_cap")
+
+    @property
+    def is_empty(self) -> bool:
+        """True when every field inherits, so the row no longer overrides anything."""
+        return (
+            self.refill_amount is None
+            and self.refill_period_days is None
+            and self.refill_cap is None
+            and self.litellm_cap is None
+            and not self.reason
+        )
 
     def __str__(self):
         parts = []
@@ -223,6 +300,10 @@ class UserRefillOverride(TimeStampMixin):
             parts.append(f"${self.refill_amount}")
         if self.refill_period_days is not None:
             parts.append(f"{self.refill_period_days}d")
+        if self.refill_cap is not None:
+            parts.append(f"cap ${self.refill_cap}")
+        if self.litellm_cap is not None:
+            parts.append(f"LiteLLM ${self.litellm_cap}")
         detail = "/".join(parts) if parts else "inherit"
         return f"Override<{self.user.email}: {detail}>"
 
@@ -423,7 +504,7 @@ class Transaction(TimeStampMixin):
         help_text=("Platform where this transaction originated: DARE or SocraticBots"),
     )
 
-    # Bot attribution (only populated for bot-driven transactions; SocraticBooks
+    # Bot attribution (only populated for bot-driven transactions; Socratic Bots
     # owns the Bot table so we keep these as plain ints, not FKs across DBs).
     bot_id = models.PositiveIntegerField(
         null=True,
@@ -665,6 +746,34 @@ class LiteLLMKey(TimeStampMixin):
             "Optional hard expiry. Past expiry hides the key from the user's wallet list."
         ),
     )
+    gateway_spend = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("Gateway-Reported Spend (USD)"),
+        help_text=_(
+            "The key's total spend as the LiteLLM gateway reports it in response "
+            "headers. The gateway's own figure, used to check DARE's estimates. "
+            "Keeps the highest value seen, because replicas can report stale totals."
+        ),
+    )
+    gateway_max_budget = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        verbose_name=_("Gateway-Reported Budget (USD)"),
+        help_text=_(
+            "The key's hard budget as the gateway reports it. Null when unset."
+        ),
+    )
+    gateway_reported_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Gateway Report Received At"),
+        help_text=_("When a gateway response last reported this key's spend."),
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
@@ -737,15 +846,21 @@ class LiteLLMKey(TimeStampMixin):
         """
         Queryset of non-expired keys the given user has access to:
         their own self-served keys, admin-assigned individual keys, and
-        ADMIN_GROUP keys whose source_group matches the user's current
-        access_code_group (FK on User; not an M2M).
+        ADMIN_GROUP keys of the group they belong to (``access_code_group``)
+        or own (``group_owner``). An owner runs the course on the same key as
+        its members without having to join it.
         """
         now = timezone.now()
         not_expired = Q(expires_at__isnull=True) | Q(expires_at__gt=now)
         user_group_id = getattr(user, "access_code_group_id", None)
 
-        owned_or_assigned = Q(source=LiteLLMKeySourceChoice.USER, owner_user=user) | Q(
-            source=LiteLLMKeySourceChoice.ADMIN_USER, assigned_user=user
+        owned_or_assigned = (
+            Q(source=LiteLLMKeySourceChoice.USER, owner_user=user)
+            | Q(source=LiteLLMKeySourceChoice.ADMIN_USER, assigned_user=user)
+            | Q(
+                source=LiteLLMKeySourceChoice.ADMIN_GROUP,
+                source_group__group_owner=user,
+            )
         )
         if user_group_id:
             owned_or_assigned = owned_or_assigned | Q(
@@ -811,6 +926,54 @@ class LiteLLMSpend(TimeStampMixin):
 
     def __str__(self):
         return f"LiteLLMSpend<{self.user.email} / {self.litellm_key.label}: {self.total_reference_amount}>"
+
+
+class MemberLimitAlert(TimeStampMixin):
+    """One stretch of a member being blocked by their gateway limit.
+
+    Opening it tells the owner; closing it, once a raised or removed limit lets
+    the member send again, tells the member. At most one is open per member and
+    group, so a member who keeps retrying does not flood the owner.
+    """
+
+    group = models.ForeignKey(
+        AccessCodeGroup,
+        on_delete=models.CASCADE,
+        related_name="member_limit_alerts",
+        verbose_name=_("Group"),
+    )
+    member = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="limit_alerts",
+        verbose_name=_("Member"),
+    )
+    limit = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        verbose_name=_("Limit (USD)"),
+        help_text=_("The spend limit the member had used up when they were blocked."),
+    )
+    resolved_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Resolved At"),
+        help_text=_("When a limit change let the member send again; empty while blocked."),
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["group", "member"],
+                condition=Q(resolved_at__isnull=True),
+                name="one_open_member_limit_alert",
+            )
+        ]
+        verbose_name = _("Member Limit Alert")
+        verbose_name_plural = _("Member Limit Alerts")
+
+    def __str__(self):
+        return f"MemberLimitAlert<{self.member.email} / {self.group.access_code}: {self.limit}>"
 
 
 class UserWalletPreference(TimeStampMixin):

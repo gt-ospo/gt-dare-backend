@@ -4,6 +4,7 @@ from djangorestframework_camel_case.util import camelize
 from rest_framework import serializers
 
 from agents.models import Agent
+from agents.services.agent_service import agent_model_ref
 from conversations.constants import ToolCallOrigin
 from conversations.models import (
     LLM,
@@ -22,10 +23,13 @@ from conversations.models import (
     WebSearchSource,
 )
 from core.services.dtos.ensemble_dto import MAX_ANGLE_CHARS, MAX_BRIEF_CHARS
+from core.services.dtos.llm_descriptor_dto import litellm_picker_id
 from core.services.energy_service import compute_relatable_stats
 from dare_tools.models import DareTool
 from files.api.serializers import FileSerializer, TagSerializer
 from mcp.models import MCPServer
+from projects.models import PersonalProject
+from projects.services.project_service import project_model_ref
 from prompts.api.serializers import PromptSerializer
 from prompts.models import Prompt
 from users.constants import VectorDBChoice
@@ -68,6 +72,32 @@ class LLMDeletionOptionsSerializer(serializers.Serializer):
     )
 
 
+class OwnedProjectField(serializers.PrimaryKeyRelatedField):
+    """A project id the requesting user owns; anything else is "does not exist"."""
+
+    def get_queryset(self):
+        user = self.context["request"].user
+        if not user.is_authenticated:
+            return PersonalProject.objects.none()
+        return PersonalProject.active_objects.filter(user=user)
+
+
+class ApplyAgentSerializer(serializers.Serializer):
+    agent = serializers.PrimaryKeyRelatedField(
+        queryset=Agent.active_objects.none(),
+        allow_null=True,
+        help_text="The user's agent to apply, or null to detach the current one.",
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["agent"].queryset = Agent.active_objects.filter(
+            user=self.context["request"].user
+        ).prefetch_related(
+            "content_files", "embedding_files", "libraries", "mcp_servers", "dare_tools"
+        )
+
+
 class ConversationSerializer(serializers.ModelSerializer):
     user = serializers.SerializerMethodField()
     prompt = PromptSerializer(read_only=True)
@@ -77,6 +107,13 @@ class ConversationSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
         write_only=True,
+    )
+    selected_model_ref = serializers.SerializerMethodField(
+        help_text=(
+            "Picker id to preselect: a stringified LLM PK, or "
+            "'litellm:<key>:<model>' when the last answer came through a "
+            "LiteLLM key."
+        )
     )
     selected_model = serializers.PrimaryKeyRelatedField(
         queryset=LLM.objects.filter(is_active=True),
@@ -108,7 +145,7 @@ class ConversationSerializer(serializers.ModelSerializer):
             "Access code redeemed by the user when starting a bot conversation. "
             "Persisted on the Conversation so the billing finalizer can resolve "
             "the matching AccessCodeGroup and its GroupWallet for institutional "
-            "(GROUP_WALLET) bots without round-tripping back to SocraticBooks."
+            "(GROUP_WALLET) bots without round-tripping back to Socratic Bots."
         ),
     )
     selected_mcp_server_ids = serializers.PrimaryKeyRelatedField(
@@ -136,6 +173,11 @@ class ConversationSerializer(serializers.ModelSerializer):
         source="selected_agent.name",
         read_only=True,
         allow_null=True,
+    )
+    project = OwnedProjectField(
+        required=False,
+        allow_null=True,
+        help_text="Personal project the conversation is filed under.",
     )
     is_owner = serializers.SerializerMethodField()
     is_forked = serializers.SerializerMethodField()
@@ -213,11 +255,13 @@ class ConversationSerializer(serializers.ModelSerializer):
             "history_limit",
             "web_search_enabled",
             "web_fetch_enabled",
+            "code_sandbox_enabled",
             "image_generation_enabled",
             "audio_transcription_enabled",
             "artifacts_enabled",
             "memory_enabled",
             "selected_model",
+            "selected_model_ref",
             "selected_media_ids",
             "prompt",
             "prompt_id",
@@ -233,6 +277,7 @@ class ConversationSerializer(serializers.ModelSerializer):
             "selected_agent",
             "selected_agent_name",
             "is_favorite",
+            "project",
             "is_published",
             "published_at",
             "is_owner",
@@ -268,6 +313,25 @@ class ConversationSerializer(serializers.ModelSerializer):
         if fallback_llm_id:
             data["selected_model"] = fallback_llm_id
         return data
+
+    def get_selected_model_ref(self, obj):
+        """Picker id of the model to preselect: a LiteLLM model when the last
+        answer came through a key, else the DARE model's stringified PK, else
+        the project's default."""
+        litellm_key_id = getattr(obj, "_last_litellm_key_id", None)
+        litellm_model = getattr(obj, "_last_litellm_model", None)
+        if litellm_key_id and litellm_model:
+            return litellm_picker_id(litellm_key_id, litellm_model)
+        llm_id = getattr(obj, "_fallback_llm_id", None) or obj.selected_model_id
+        if llm_id is not None:
+            return str(llm_id)
+        # Applying a gateway agent leaves no DARE model; its model is the choice.
+        if obj.selected_agent_id:
+            agent_ref = agent_model_ref(obj.selected_agent)
+            if agent_ref:
+                return agent_ref
+        # A chat that has not answered yet starts on its project's default.
+        return project_model_ref(obj.project) if obj.project_id else None
 
 
 class ConversationSummarySerializer(serializers.ModelSerializer):
@@ -649,6 +713,14 @@ class ArtifactSerializer(serializers.ModelSerializer):
             {"id": v.id, "version": v.version, "createdAt": v.created_at.isoformat()}
             for v in versions
         ]
+
+
+class SnippetArtifactRequestSerializer(serializers.Serializer):
+    """Open a code block from an assistant message as an editable artifact."""
+
+    message_id = serializers.IntegerField()
+    language = serializers.CharField(max_length=40, allow_blank=True)
+    content = serializers.CharField(max_length=200_000, trim_whitespace=False)
 
 
 class ArtifactListSerializer(serializers.ModelSerializer):

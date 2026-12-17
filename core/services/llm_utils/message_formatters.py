@@ -7,7 +7,7 @@ required by various LLM providers (OpenAI, Claude, Gemini).
 
 import base64
 import json
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 from google.genai import types
 
@@ -45,8 +45,8 @@ class MessageFormatter:
         filtered_messages = []
 
         for message in messages:
-            if message.get('role') == 'system':
-                system_message = message.get('content', '')
+            if message.get("role") == "system":
+                system_message = message.get("content", "")
             else:
                 filtered_messages.append(message)
 
@@ -64,10 +64,12 @@ class MessageFormatter:
         Returns:
             Formatted text string
         """
-        return separator.join([
-            f"{msg.get('role', 'user').capitalize()}: {msg.get('content', '')}"
-            for msg in messages
-        ]).strip()
+        return separator.join(
+            [
+                f"{msg.get('role', 'user').capitalize()}: {msg.get('content', '')}"
+                for msg in messages
+            ]
+        ).strip()
 
 
 class GeminiMessageFormatter:
@@ -120,18 +122,61 @@ class GeminiMessageFormatter:
                     if "base64," in image_url:
                         mime_type, base64_data = image_url.split("base64,", 1)
                         mime_type = mime_type.split(":")[1].split(";")[0]
-                        parts.append(types.Part(
-                            inline_data=types.Blob(
-                                mime_type=mime_type,
-                                data=base64.b64decode(base64_data)
+                        parts.append(
+                            types.Part(
+                                inline_data=types.Blob(
+                                    mime_type=mime_type,
+                                    data=base64.b64decode(base64_data),
+                                )
                             )
-                        ))
+                        )
 
         return parts
 
 
 class OpenAIMessageFormatter:
     """OpenAI-specific message formatting utilities."""
+
+    @staticmethod
+    def format_tools_for_responses_api(
+        tools: Optional[List[Dict]],
+    ) -> List[Dict]:
+        """
+        Convert Chat Completions tool definitions to Responses API shape.
+
+        Chat Completions nests the schema under a "function" key; the Responses
+        API flattens it. Hosted tools (``{"type": "web_search"}``) pass through
+        untouched.
+
+        Args:
+            tools: Tools in Chat Completions shape
+
+        Returns:
+            Tools in Responses API shape
+        """
+        converted = []
+
+        for tool in tools or []:
+            if tool.get("type") != "function":
+                converted.append(tool)
+                continue
+
+            function = tool.get("function") or {}
+            if not function:
+                # Already flat - keep as-is.
+                converted.append(tool)
+                continue
+
+            converted.append(
+                {
+                    "type": "function",
+                    "name": function.get("name"),
+                    "description": function.get("description", ""),
+                    "parameters": function.get("parameters", {}),
+                }
+            )
+
+        return converted
 
     @staticmethod
     def format_for_responses_api(messages: List[Dict]) -> Union[str, List]:
@@ -145,18 +190,14 @@ class OpenAIMessageFormatter:
             String for plain text-only, list of input items once the history
             carries tool turns or images
         """
-        if OpenAIMessageFormatter._has_tool_turns(messages):
-            # Tool turns must stay structured: flattening them to
-            # "assistant: " / "tool: ..." lines drops the call_id linkage the
-            # model needs to tie a result back to the call it made.
+        # Tool turns and images must stay structured: flattening tool turns
+        # drops the call_id linkage, and images need typed input parts.
+        if OpenAIMessageFormatter._has_tool_turns(
+            messages
+        ) or MessageFormatter.has_multimodal_content(messages):
             return OpenAIMessageFormatter._build_tool_aware_input(messages)
 
-        has_multimodal = MessageFormatter.has_multimodal_content(messages)
-
-        if not has_multimodal:
-            return "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
-
-        return OpenAIMessageFormatter._build_multimodal_content(messages)
+        return "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
 
     @staticmethod
     def _has_tool_turns(messages: List[Dict]) -> bool:
@@ -248,35 +289,6 @@ class OpenAIMessageFormatter:
         return parts
 
     @staticmethod
-    def _build_multimodal_content(messages: List[Dict]) -> List:
-        """
-        Build multimodal content array for Responses API.
-
-        Args:
-            messages: List of message dictionaries
-
-        Returns:
-            List of content items
-        """
-        input_data = []
-        for msg in messages:
-            role_prefix = f"{msg['role']}: "
-            content = msg.get("content", "")
-
-            if isinstance(content, str):
-                input_data.append({"type": "text", "text": role_prefix + content})
-                continue
-
-            # Process structured content (text + images)
-            for item in content:
-                if item.get("type") == "text":
-                    input_data.append({"type": "text", "text": role_prefix + item["text"]})
-                elif item.get("type") == "image_url":
-                    input_data.append({"type": "image_url", "image_url": item["image_url"]["url"]})
-
-        return input_data
-
-    @staticmethod
     def flatten_to_text(messages: List[Dict]) -> str:
         """
         Flatten messages to text-only format (removes images).
@@ -291,7 +303,7 @@ class OpenAIMessageFormatter:
         """
         flat = []
         for msg in messages:
-            content = msg.get('content', '')
+            content = msg.get("content", "")
             if isinstance(content, str):
                 flat.append(f"{msg['role']}: {content}")
         return "\n".join(flat)

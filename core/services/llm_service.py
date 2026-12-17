@@ -7,10 +7,17 @@ from conversations.constants import Provider, SenderType
 from conversations.models import LLM, Conversation, Message
 from core.integrations import ToolFetcher
 from core.services.api_key_service import (
-    get_dispatch_credentials_for_user,
+    get_chat_dispatch_credentials,
     get_provider_api_key,
 )
 from core.services.claude_service import ClaudeService
+from core.services.code_sandbox import (
+    ANTHROPIC_PROVIDER,
+    OPENAI_PROVIDER,
+    SandboxScope,
+    sandbox_tool,
+    with_sandbox_files,
+)
 from core.services.custom_llm_service import CustomLLMService
 from core.services.document_processor import DocumentProcessor
 from core.services.dtos import (
@@ -133,7 +140,11 @@ class LLMService:
 
     # ========== Tool-Loop Seams ==========
 
-    async def prepare_chat(self, request: LLMQueryRequest) -> PreparedChat:
+    async def prepare_chat(
+        self,
+        request: LLMQueryRequest,
+        messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> PreparedChat:
         """Build everything a tool loop needs, exactly once per turn.
 
         Runs the full prompt build (system, context, RAG pre-injection,
@@ -144,55 +155,83 @@ class LLMService:
 
         Args:
             request: LLMQueryRequest for the turn.
+            messages: A host-built prompt (system, history, current message)
+                that replaces the chat prompt build; the host owns its context.
 
         Returns:
             PreparedChat ready for round streaming.
         """
         llm = await self._resolve_llm(request)
-        self._pending_memory_context = []
-        self._pending_context_trace = None
-        messages = await self._build_messages_for_request(request, llm)
-        context_trace = self._pending_context_trace
-
-        media_start = time.monotonic()
-        all_images = await self._process_media_files(request)
-
-        if all_images:
-            messages = await self.add_video_transcriptions_to_context(
-                all_images, messages, request.user
-            )
-        media_ms = int((time.monotonic() - media_start) * 1000)
-
-        tools_start = time.monotonic()
-        all_tools = await self.tool_fetcher.get_all_tools(request, llm, None)
-        llm_tools = self._append_web_tools(request, llm, all_tools)
-        tools_ms = int((time.monotonic() - tools_start) * 1000)
-
-        # Media processing and tool resolution happen here rather than in the
-        # message builder, so their stages append to the builder's trace.
-        if context_trace:
-            if all_images:
-                context_trace["stages"].append(
-                    {"kind": "media", "ms": media_ms, "count": len(all_images)}
-                )
-            if llm_tools:
-                context_trace["stages"].append(
-                    {"kind": "tools", "ms": tools_ms, "count": len(llm_tools)}
-                )
-            context_trace["totalMs"] += media_ms + tools_ms
-
+        # Resolved before the prompt build: whether the provider can run the
+        # sandbox decides if full-text files are inlined or uploaded.
         ai_service = await self._get_request_ai_service(llm, request)
+        try:
+            sandbox_scope = self._code_sandbox_scope(request, ai_service)
+            if sandbox_scope:
+                sandbox_scope = await with_sandbox_files(
+                    sandbox_scope,
+                    request.context.file_ids,
+                    request.context.embedding_ids,
+                )
+            self._pending_memory_context = []
+            self._pending_context_trace = None
+            if messages is None:
+                messages = await self._build_messages_for_request(
+                    request, llm, code_sandbox=sandbox_scope
+                )
+            context_trace = self._pending_context_trace
 
-        return PreparedChat(
-            messages=messages,
-            tools=llm_tools,
-            images=all_images,
-            ai_service=ai_service,
-            generation=request.generation,
-            memory_context=self._pending_memory_context,
-            llm=llm,
-            context_trace=context_trace,
-        )
+            media_start = time.monotonic()
+            all_images = await self._process_media_files(request)
+
+            if all_images:
+                messages = await self.add_video_transcriptions_to_context(
+                    all_images, messages, request.user
+                )
+            media_ms = int((time.monotonic() - media_start) * 1000)
+
+            tools_start = time.monotonic()
+            all_tools = await self.tool_fetcher.get_all_tools(request, llm, None)
+            llm_tools = self._append_web_tools(request, llm, all_tools)
+            if sandbox_scope:
+                llm_tools = [
+                    *(llm_tools or []),
+                    sandbox_tool(sandbox_scope),
+                ]
+            tools_ms = int((time.monotonic() - tools_start) * 1000)
+
+            # Media processing and tool resolution happen here rather than in the
+            # message builder, so their stages append to the builder's trace.
+            if context_trace:
+                if all_images:
+                    context_trace["stages"].append(
+                        {"kind": "media", "ms": media_ms, "count": len(all_images)}
+                    )
+                if llm_tools:
+                    context_trace["stages"].append(
+                        {"kind": "tools", "ms": tools_ms, "count": len(llm_tools)}
+                    )
+                context_trace["totalMs"] += media_ms + tools_ms
+
+            return PreparedChat(
+                messages=messages,
+                tools=llm_tools,
+                images=all_images,
+                ai_service=ai_service,
+                generation=request.generation,
+                memory_context=self._pending_memory_context,
+                llm=llm,
+                context_trace=context_trace,
+            )
+
+        except BaseException:
+            close = getattr(ai_service, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    logger.warning("Unable to close model client after setup failure")
+            raise
 
     async def stream_round(
         self,
@@ -240,8 +279,34 @@ class LLMService:
             raise ValueError("No active LLM found")
         return llm
 
+    @staticmethod
+    def _code_sandbox_scope(
+        request: LLMQueryRequest, ai_service: Any
+    ) -> Optional[SandboxScope]:
+        """The provider sandbox and the owners whose files may enter it, or
+        None when it is off.
+
+        Only OpenAI and Anthropic called directly run one; a LiteLLM route is a
+        CustomLLMService.
+        """
+        if not request.requires_code_sandbox():
+            return None
+        if isinstance(ai_service, OpenAIService) and ai_service.base_url is None:
+            provider = OPENAI_PROVIDER
+        elif isinstance(ai_service, ClaudeService):
+            provider = ANTHROPIC_PROVIDER
+        else:
+            return None
+        owner_ids = [request.user.id if request.user else None]
+        owner_ids.append(request.context.file_owner_id)
+        owner_ids = [owner_id for owner_id in owner_ids if owner_id]
+        return SandboxScope(provider, owner_ids) if owner_ids else None
+
     async def _build_messages_for_request(
-        self, request: LLMQueryRequest, llm: LLM
+        self,
+        request: LLMQueryRequest,
+        llm: LLM,
+        code_sandbox: Optional[SandboxScope] = None,
     ) -> List[Dict[str, str]]:
         """Build messages array based on request type (Socratic vs Standard).
 
@@ -263,7 +328,7 @@ class LLMService:
         if is_socratic:
             return await self._build_socratic_mode_messages(request)
         else:
-            return await self._build_standard_messages(request)
+            return await self._build_standard_messages(request, code_sandbox)
 
     async def _build_socratic_mode_messages(
         self, request: LLMQueryRequest
@@ -288,11 +353,16 @@ class LLMService:
         return result.messages
 
     async def _build_standard_messages(
-        self, request: LLMQueryRequest
+        self,
+        request: LLMQueryRequest,
+        code_sandbox: Optional[SandboxScope] = None,
     ) -> List[Dict[str, str]]:
         """Build messages for standard (non-Socratic) mode."""
         result = await build_standard_messages(
-            request, self.document_processor, self.file_processor
+            request,
+            self.document_processor,
+            self.file_processor,
+            code_sandbox=code_sandbox,
         )
         # Store memory context for inclusion in final usage data
         self._pending_memory_context = result.memory_context
@@ -406,9 +476,7 @@ class LLMService:
                 request.generation.effort,
                 structured_spec=request.generation.structured_spec,
             )
-            logger.info(
-                f"[LLMService] Structured output response received: {text[:200]}..."
-            )
+            logger.info("[LLMService] Structured output response received.")
             yield text, None
         else:
             # Standard streaming completion, downgraded to the legacy
@@ -464,34 +532,63 @@ class LLMService:
         return await add_video_transcriptions_to_messages(media_items, messages, user)
 
     async def _get_request_ai_service(self, llm, request):
-        snapshot = getattr(request.message_obj, "_dispatch_snapshot", None)
-        if snapshot is None:
-            return await self._get_ai_service(llm, request.user)
-        return await self._get_ai_service(llm, request.user, snapshot)
+        message = getattr(request, "message_obj", None)
+        snapshot = getattr(message, "_dispatch_snapshot", None)
+        if snapshot is not None:
+            if (
+                snapshot.actor_id is None
+                or snapshot.provider is None
+                or snapshot.model_identifier is None
+                or request.bot_id is not None
+                or request.user is None
+                or request.user.pk != snapshot.actor_id
+                or llm.provider != snapshot.provider
+                or llm.identifier != snapshot.model_identifier
+                or request.litellm_model_ref != snapshot.model_ref
+            ):
+                raise ValueError("The selected model or wallet changed. Please retry.")
+        return await self._get_ai_service(
+            llm,
+            request.user,
+            bot_id=request.bot_id,
+            litellm_model_ref=request.litellm_model_ref,
+            snapshot=snapshot,
+        )
 
-    async def _get_ai_service(self, llm: LLM, user=None, snapshot=None) -> AIService:
+    async def _get_ai_service(
+        self,
+        llm: LLM,
+        user=None,
+        snapshot=None,
+        *,
+        bot_id: Optional[int] = None,
+        litellm_model_ref: Optional[str] = None,
+    ) -> AIService:
         """Build the AI service that will dispatch this call.
 
-        Resolution path:
-          - With ``user``: read the wallet-aware ``ResolvedDispatchCredentials``
-            from ``api_key_service``. When the user's active wallet is LITELLM,
-            ``creds.use_litellm_proxy`` is True and we route every provider
-            through ``OpenAIService`` configured with the proxy ``base_url`` —
-            LiteLLM is OpenAI-compatible at ``<base>/v1/...``, so a single
-            client suffices regardless of the underlying model's nominal
-            provider. Provider-native paths (Anthropic, Gemini, Llama) only
-            run on DARE / BYO wallets.
-          - Without ``user``: legacy system-key path (DARE only).
+        Credentials come from ``get_chat_dispatch_credentials``: a LiteLLM
+        model is sent through the key in ``litellm_model_ref``, a bot turn is
+        paid as the bot router decides, and anything else through the user's
+        active wallet. A LiteLLM route goes through ``CustomLLMService`` with the
+        proxy ``base_url`` — LiteLLM is OpenAI-compatible whatever vendor is
+        behind it. Without a user or bot, the system key pays (DARE only).
 
         Args:
             llm: The LLM model to use. May be a real DB row or an unsaved stub
                 materialized from a synthetic LiteLLM descriptor.
             user: Optional user instance for wallet-aware credential resolution.
+            bot_id: Socratic bot the call belongs to, if any.
+            litellm_model_ref: Picker id when ``llm`` is a LiteLLM stub.
         """
         if snapshot is not None:
             creds = snapshot.credentials
-        elif user:
-            creds = await get_dispatch_credentials_for_user(llm.provider, user)
+        elif user or bot_id is not None:
+            creds = await get_chat_dispatch_credentials(
+                llm.provider,
+                user,
+                bot_id=bot_id,
+                litellm_model_ref=litellm_model_ref,
+            )
         else:
             creds = ResolvedDispatchCredentials(
                 api_key=await get_provider_api_key(llm.provider),
@@ -507,6 +604,8 @@ class LLMService:
                 llm=llm,
                 api_key=creds.api_key,
                 base_url=creds.base_url,
+                litellm_key_id=creds.litellm_key_id,
+                gateway_user=creds.gateway_user,
             )
 
         api_key = creds.api_key
@@ -546,12 +645,15 @@ class LLMService:
     def _get_web_search_tools(self, llm: LLM) -> list:
         """Get web search tools based on the LLM provider.
 
-        All three providers (OpenAI, Claude, Gemini) support native web search.
+        OpenAI, Claude and Gemini search natively; a custom endpoint gets a
+        marker that ``CustomLLMService`` routes for LiteLLM gateways and drops
+        elsewhere.
         """
         provider_tools = {
             Provider.OPENAI.value: OpenAIService.get_web_search_tool,
             Provider.CLAUDE.value: ClaudeService.get_web_search_tool,
             Provider.GEMINI.value: GeminiService.get_web_search_tool,
+            Provider.CUSTOM.value: CustomLLMService.get_web_search_tool,
         }
 
         tool_func = provider_tools.get(llm.provider)

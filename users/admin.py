@@ -1,4 +1,6 @@
+from allauth.account.models import EmailAddress
 from django.contrib import admin
+from django.db import transaction
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from django.utils.translation import gettext_lazy as _
 from django.contrib import messages
@@ -7,8 +9,14 @@ from django.utils import timezone
 from datetime import timedelta
 
 from users.models import User, AccessCodeGroup
+from users.access_request_models import AccessRequest
+from users.services.access_request_service import activate_registration
 from billing.services import WalletService
-from billing.admin import GroupWalletInline, UserRefillOverrideInline
+from billing.admin import (
+    GroupWalletInline,
+    LiteLLMKeyAdminForm,
+    UserRefillOverrideInline,
+)
 from billing.constants import (
     LiteLLMKeySourceChoice,
     TransactionSourceChoice,
@@ -48,9 +56,10 @@ class LiteLLMCohortKeyInline(admin.TabularInline):
     without rendering those fields on the form.
     """
     model = LiteLLMKey
+    form = LiteLLMKeyAdminForm
     fk_name = "source_group"
     extra = 0
-    fields = ("label", "base_url", "api_key", "expires_at")
+    fields = ("label", "base_url", "api_key", "background_model", "expires_at")
 
     def get_queryset(self, request):
         return super().get_queryset(request).filter(source=LiteLLMKeySourceChoice.ADMIN_GROUP)
@@ -94,7 +103,7 @@ class AccessCodeGroupAdmin(admin.ModelAdmin):
 
     action_form = GroupCreditActionForm
 
-    @admin.action(description="Credit all users in selected group(s)")
+    @admin.action(permissions=["change"], description="Credit all users in selected group(s)")
     def credit_groups_users(self, request, queryset):
         try:
             amount_str = request.POST.get('amount')
@@ -134,12 +143,12 @@ class AccessCodeGroupAdmin(admin.ModelAdmin):
             'fields': ('default_role',),
             'description': (
                 'Role assigned to users who register with this access code.<br><br>'
-                '<strong>SUPERADMIN</strong> — Full DARE platform access + SocraticBooks creator + admin privileges.<br>'
-                '<strong>SUPERVISOR</strong> — DARE platform access + cross-user bot/agent management in SocraticBooks + creator access.<br>'
-                '<strong>RESEARCHER</strong> — DARE platform access + SocraticBooks creator (can create and manage books).<br>'
-                '<strong>USER</strong> — DARE platform access + SocraticBooks student/consumer (can read and interact with books).<br>'
-                '<strong>CREATOR</strong> — No DARE access + SocraticBooks creator (can create and manage books only).<br>'
-                '<strong>SB_USER</strong> — No DARE access + SocraticBooks student/consumer only.'
+                '<strong>SUPERADMIN</strong> — Full DARE platform access + Socratic Bots creator + admin privileges.<br>'
+                '<strong>SUPERVISOR</strong> — DARE platform access + cross-user bot/agent management in Socratic Bots + creator access.<br>'
+                '<strong>RESEARCHER</strong> — DARE platform access + Socratic Bots creator (can create and manage bots).<br>'
+                '<strong>USER</strong> — DARE platform access + Socratic Bots student/consumer (can read and interact with bots).<br>'
+                '<strong>CREATOR</strong> — No DARE access + Socratic Bots creator (can create and manage bots only).<br>'
+                '<strong>SB_USER</strong> — No DARE access + Socratic Bots student/consumer only.'
             )
         }),
         (_('Model Access'), {
@@ -275,7 +284,7 @@ class UserAdmin(DjangoUserAdmin):
 
     action_form = CreditActionForm
 
-    @admin.action(description="Credit selected users' wallets")
+    @admin.action(permissions=["change"], description="Credit selected users' wallets")
     def credit_selected_users(self, request, queryset):
         try:
             amount_str = request.POST.get('amount')
@@ -359,7 +368,12 @@ class UserAdmin(DjangoUserAdmin):
     list_filter = ("is_staff", "is_superuser", "is_active", "platform_role", LastLoginFilter, "vector_db", "storage_backend", "access_code_group", "auth_source")
     search_fields = ("email", "first_name", "last_name")
     ordering = ("-last_login",)
-    actions = ["credit_selected_users", "disable_inactive_accounts"]
+    actions = [
+        "credit_selected_users",
+        "disable_inactive_accounts",
+        "mark_email_verified",
+        "activate_approved_verified_registrations",
+    ]
     date_hierarchy = "date_joined"
 
     def last_login_display(self, obj):
@@ -407,7 +421,7 @@ class UserAdmin(DjangoUserAdmin):
     activity_status.short_description = "Activity"
     activity_status.admin_order_field = "last_login"
 
-    @admin.action(description=_("Disable selected accounts"))
+    @admin.action(permissions=["change"], description=_("Disable selected accounts"))
     def disable_inactive_accounts(self, request, queryset):
         """Disable selected accounts that are currently active"""
         count = queryset.filter(is_active=True).update(is_active=False)
@@ -421,5 +435,58 @@ class UserAdmin(DjangoUserAdmin):
                 "No accounts changed: the selected accounts are already inactive.",
                 level=messages.WARNING,
             )
+
+    @admin.action(permissions=["change"], description="Mark email verified")
+    def mark_email_verified(self, request, queryset):
+        verified_count = 0
+        failed_count = 0
+        for user in queryset:
+            with transaction.atomic():
+                address = EmailAddress.objects.filter(
+                    user=user, email__iexact=user.email
+                ).first()
+                if address is None:
+                    address = EmailAddress.objects.create(user=user, email=user.email)
+                if not address.set_verified(commit=True):
+                    failed_count += 1
+                    continue
+                address.set_as_primary()
+                verified_count += 1
+        if verified_count:
+            self.message_user(
+                request,
+                f"Marked {verified_count} user email(s) as verified. "
+                "Pending requests need approval; verification does not activate accounts. "
+                "Use the separate activation action for approved, verified registrations.",
+                level=messages.SUCCESS,
+            )
+        if failed_count:
+            self.message_user(
+                request,
+                f"Could not verify {failed_count} user email(s); review those accounts.",
+                level=messages.WARNING,
+            )
+
+
+    @admin.action(
+        permissions=["change"],
+        description="Activate approved, verified registrations (enables eligible inactive accounts)",
+    )
+    def activate_approved_verified_registrations(self, request, queryset):
+        activated = 0
+        for user in queryset:
+            request_id = (
+                AccessRequest.objects.filter(registered_user=user)
+                .values_list("pk", flat=True)
+                .first()
+            )
+            if request_id is not None and activate_registration(request_id):
+                activated += 1
+        self.message_user(
+            request,
+            f"Activated {activated} approved, verified registration(s). "
+            "Other accounts may already be active or require review.",
+            level=messages.SUCCESS if activated else messages.WARNING,
+        )
 
 admin.site.register(User, UserAdmin)

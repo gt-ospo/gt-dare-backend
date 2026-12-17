@@ -1,5 +1,5 @@
 """
-Typed client for DARE-to-SocraticBooks internal endpoints.
+Typed client for the Socratic Bots internal endpoints that DARE calls.
 
 Caching: ``get_bot_billing_config`` is hot — every LLM call into a bot
 conversation runs through the wallet router. We cache for 60s using Django's
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class BotBillingConfig:
-    """Snapshot of a SocraticBooks bot's billing config as DARE sees it.
+    """Snapshot of a Socratic bot's billing config as DARE sees it.
 
     Per the new SB rule, billing always follows: chatter pays if
     authenticated; otherwise (anonymous public-bot traffic) the bot owner
@@ -37,6 +37,10 @@ class BotBillingConfig:
     budget_used: Decimal
     is_publicly_deployed: bool
     is_active: bool
+    # Picker id of the chat model the owner saved on the bot: the only model
+    # the owner's LiteLLM key may be spent on inside its conversations.
+    chat_model_ref: Optional[str] = None
+    tracking_model_ref: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -63,11 +67,11 @@ class SocraticNullificationResult:
 
 
 class SocraticBooksRequestError(RuntimeError):
-    """Raised when a configured SocraticBooks integration cannot complete a call."""
+    """Raised when a configured Socratic Bots integration cannot complete a call."""
 
 
 class SocraticBooksClient:
-    """Authenticated internal SocraticBooks calls invoked from DARE."""
+    """Authenticated internal Socratic Bots calls invoked from DARE."""
 
     REQUEST_TIMEOUT = 5  # seconds
     BILLING_CONFIG_TTL = 60  # seconds
@@ -85,7 +89,7 @@ class SocraticBooksClient:
 
     @classmethod
     def is_configured(cls) -> bool:
-        """Return whether this DARE deployment is connected to SocraticBooks."""
+        """Return whether this DARE deployment is connected to Socratic Bots."""
         return bool(cls._base_url())
 
     @classmethod
@@ -94,11 +98,11 @@ class SocraticBooksClient:
         headers = cls._headers()
         if not base_url:
             raise SocraticBooksRequestError(
-                "SocraticBooks backend URL is not configured."
+                "Socratic Bots backend URL is not configured."
             )
         if not headers:
             raise SocraticBooksRequestError(
-                "DARE_INTERNAL_KEY is not configured for SocraticBooks requests."
+                "DARE_INTERNAL_KEY is not configured for Socratic Bots requests."
             )
         return base_url, headers
 
@@ -111,28 +115,66 @@ class SocraticBooksClient:
     @classmethod
     def get_model_dependencies(cls, model_id: int) -> SocraticModelDependencies:
         """Return Socratic bots that currently store the DARE model ID."""
+        bots = cls._get_dependencies(
+            f"/api/bots/internal/model-dependents/{model_id}/",
+            subject=f"model {model_id}",
+        )
+        return SocraticModelDependencies(model_id=model_id, bots=bots)
+
+    @classmethod
+    def get_litellm_key_dependencies(
+        cls, key_id: str
+    ) -> tuple[SocraticBotDependency, ...]:
+        """Return Socratic bots whose model routes through the LiteLLM key."""
+        return cls._get_dependencies(
+            f"/api/bots/internal/litellm-key-dependents/{key_id}/",
+            subject=f"LiteLLM key {key_id}",
+        )
+
+    @classmethod
+    def nullify_model_references(
+        cls,
+        model_id: int,
+    ) -> SocraticNullificationResult:
+        """Clear a deleted DARE model from Socratic bots and deactivate them."""
+        return cls._nullify(
+            f"/api/bots/internal/nullify-model/{model_id}/",
+            subject=f"model {model_id}",
+        )
+
+    @classmethod
+    def nullify_litellm_key_references(cls, key_id: str) -> SocraticNullificationResult:
+        """Clear a deleted LiteLLM key's models from bots and deactivate them."""
+        return cls._nullify(
+            f"/api/bots/internal/nullify-litellm-key/{key_id}/",
+            subject=f"LiteLLM key {key_id}",
+        )
+
+    @classmethod
+    def _get_dependencies(
+        cls, path: str, *, subject: str
+    ) -> tuple[SocraticBotDependency, ...]:
         base_url, headers = cls._required_connection()
-        url = f"{base_url}/api/bots/internal/model-dependents/{model_id}/"
         try:
             response = requests.get(
-                url,
+                f"{base_url}{path}",
                 headers=headers,
                 timeout=cls.REQUEST_TIMEOUT,
             )
         except requests.RequestException as exc:
             raise SocraticBooksRequestError(
-                f"Could not check SocraticBooks model dependencies: {exc}"
+                f"Could not check Socratic Bots dependencies: {exc}"
             ) from exc
 
         if response.status_code != 200:
             logger.error(
-                "model-dependents returned %s for model %s: %s",
+                "dependency check returned %s for %s: %s",
                 response.status_code,
-                model_id,
+                subject,
                 response.text[:200],
             )
             raise SocraticBooksRequestError(
-                "SocraticBooks rejected the model dependency check."
+                "Socratic Bots rejected the model dependency check."
             )
 
         try:
@@ -168,39 +210,33 @@ class SocraticBooksClient:
                 )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise SocraticBooksRequestError(
-                "SocraticBooks returned an invalid dependency response."
+                "Socratic Bots returned an invalid dependency response."
             ) from exc
-
-        return SocraticModelDependencies(model_id=model_id, bots=tuple(bots))
+        return tuple(bots)
 
     @classmethod
-    def nullify_model_references(
-        cls,
-        model_id: int,
-    ) -> SocraticNullificationResult:
-        """Clear a deleted DARE model from Socratic bots and deactivate them."""
+    def _nullify(cls, path: str, *, subject: str) -> SocraticNullificationResult:
         base_url, headers = cls._required_connection()
-        url = f"{base_url}/api/bots/internal/nullify-model/{model_id}/"
         try:
             response = requests.post(
-                url,
+                f"{base_url}{path}",
                 headers=headers,
                 timeout=cls.REQUEST_TIMEOUT,
             )
         except requests.RequestException as exc:
             raise SocraticBooksRequestError(
-                f"Could not update SocraticBooks model references: {exc}"
+                f"Could not update Socratic Bots model references: {exc}"
             ) from exc
 
         if response.status_code != 200:
             logger.error(
-                "nullify-model returned %s for model %s: %s",
+                "reference cleanup returned %s for %s: %s",
                 response.status_code,
-                model_id,
+                subject,
                 response.text[:200],
             )
             raise SocraticBooksRequestError(
-                "SocraticBooks rejected the model reference cleanup."
+                "Socratic Bots rejected the model reference cleanup."
             )
 
         try:
@@ -223,7 +259,7 @@ class SocraticBooksClient:
             )
         except (AttributeError, TypeError, ValueError) as exc:
             raise SocraticBooksRequestError(
-                "SocraticBooks returned an invalid cleanup response."
+                "Socratic Bots returned an invalid cleanup response."
             ) from exc
 
     @classmethod
@@ -282,6 +318,8 @@ class SocraticBooksClient:
                 budget_used=Decimal(body.get("budgetUsed") or "0"),
                 is_publicly_deployed=bool(body.get("isPubliclyDeployed", False)),
                 is_active=bool(body.get("isActive", True)),
+                chat_model_ref=body.get("chatModelDareId"),
+                tracking_model_ref=body.get("trackingModelDareId"),
             )
         except (KeyError, TypeError, ValueError) as exc:
             logger.error("billing-config payload malformed for bot %s: %s", bot_id, exc)
@@ -297,7 +335,7 @@ class SocraticBooksClient:
 
     @classmethod
     def update_bot_budget(cls, bot_id: int, cost: Decimal) -> bool:
-        """Increment SocraticBooks public deployment budget usage."""
+        """Increment Socratic Bots public deployment budget usage."""
         if cost is None or cost <= 0:
             return True
 
@@ -350,7 +388,7 @@ class SocraticBooksClient:
 
     @classmethod
     def delete_user(cls, dare_user_id: int) -> bool:
-        """Delete the SocraticBooks account linked to a DARE user.
+        """Delete the Socratic Bots account linked to a DARE user.
 
         Called during account expunge. Returns ``True`` when the SB account
         was deleted or none exists (404); ``False`` when SB is unreachable or

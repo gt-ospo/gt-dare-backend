@@ -13,6 +13,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from agents.models import Agent
+from billing import litellm_key_service
 from billing.constants import (
     LiteLLMKeySourceChoice,
     TransactionSourceChoice,
@@ -35,6 +36,7 @@ from billing.models import (
 from billing.services import TransactionExportService
 from conversations.constants import ModelTier, Provider
 from conversations.models import Message
+from core.services.nrp_url_policy import NRPURLPolicyError, normalize_nrp_url
 from files.models import File
 from users.models import User
 from workflows.models.core import WorkflowRun
@@ -210,7 +212,7 @@ class TransactionAdmin(admin.ModelAdmin):
     total_tokens_display.admin_order_field = "input_tokens"
 
     def export_transactions_to_csv(self, request, queryset):
-        return TransactionExportService.export_to_csv(queryset)
+        return TransactionExportService.export_to_csv(queryset, include_owner=True)
 
     export_transactions_to_csv.short_description = "Export selected transactions to CSV"
 
@@ -220,7 +222,7 @@ class TransactionAdmin(admin.ModelAdmin):
 
 @admin.register(SystemRefillPolicy)
 class SystemRefillPolicyAdmin(admin.ModelAdmin):
-    list_display = ("refill_amount", "refill_period_days", "updated_at")
+    list_display = ("refill_amount", "refill_period_days", "refill_cap", "updated_at")
     readonly_fields = ("created_at", "updated_at")
 
     def has_add_permission(self, request):
@@ -256,6 +258,8 @@ class GroupWalletAdmin(admin.ModelAdmin):
         "budget_balance",
         "refill_amount",
         "refill_period_days",
+        "refill_cap",
+        "litellm_member_cap",
         "is_active",
         "updated_at",
     )
@@ -356,6 +360,14 @@ class GroupWalletAdmin(admin.ModelAdmin):
                 request, "Provide amount, period_days, or both.", level=messages.ERROR
             )
             return
+        # The serializer's bounds do not run here.
+        if (amount is not None and amount < 0) or (period is not None and period < 1):
+            self.message_user(
+                request,
+                "Amount cannot be negative and period must be at least 1 day.",
+                level=messages.ERROR,
+            )
+            return
 
         changed = 0
         for gw in queryset:
@@ -400,11 +412,14 @@ class GroupWalletInline(admin.StackedInline):
                     "budget_balance",
                     "refill_amount",
                     "refill_period_days",
+                    "refill_cap",
+                    "litellm_member_cap",
                     "is_active",
                 ),
                 "description": (
                     "Budget fund the group; drained by scheduled refills and one-off "
-                    "allocations. Leave refill fields blank to inherit the system default."
+                    "allocations. Leave refill fields blank to inherit the system default. "
+                    "The LiteLLM limit caps each member's spend through the group's keys."
                 ),
             },
         ),
@@ -427,6 +442,8 @@ class UserRefillOverrideAdmin(admin.ModelAdmin):
         "user",
         "refill_amount",
         "refill_period_days",
+        "refill_cap",
+        "litellm_cap",
         "set_by",
         "updated_at",
     )
@@ -450,6 +467,8 @@ class UserRefillOverrideInline(admin.StackedInline):
                 "fields": (
                     "refill_amount",
                     "refill_period_days",
+                    "refill_cap",
+                    "litellm_cap",
                     "reason",
                     "set_by",
                     "created_at",
@@ -479,6 +498,98 @@ class IsExpiredFilter(admin.SimpleListFilter):
         return queryset
 
 
+class LiteLLMKeyAdminForm(forms.ModelForm):
+    """Keeps the stored API key write-only and offers the gateway's models for the
+    background model instead of free text."""
+
+    api_key = forms.CharField(
+        required=False,
+        max_length=500,
+        label=_("API Key"),
+        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+    )
+
+    class Meta:
+        model = LiteLLMKey
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._mask_api_key()
+        self._offer_background_models()
+
+    def _mask_api_key(self):
+        field = self.fields.get("api_key")
+        if field is None:
+            return
+        if self.instance._state.adding:
+            field.required = True
+            field.help_text = _("LiteLLM proxy API key, stored encrypted.")
+            return
+        key = self.instance.api_key or ""
+        field.help_text = _(
+            "Stored key: %(masked)s. Leave blank to keep it; enter a new key to replace it."
+        ) % {"masked": f"{key[:3]}…{key[-4:]}" if len(key) > 7 else "•" * len(key)}
+
+    def clean_api_key(self):
+        return self.cleaned_data["api_key"] or self.instance.api_key
+
+    def clean_base_url(self):
+        value = self.cleaned_data["base_url"]
+        key_field = self.fields.get("api_key")
+        submitted_key = (
+            key_field.widget.value_from_datadict(
+                self.data, self.files, self.add_prefix("api_key")
+            )
+            if key_field is not None and not key_field.disabled
+            else None
+        )
+        key_replaced = bool(submitted_key is not None and str(submitted_key).strip())
+        if (
+            not self.instance._state.adding
+            and "base_url" not in self.changed_data
+            and not key_replaced
+        ):
+            return value
+        try:
+            normalized, _is_nrp = normalize_nrp_url(value)
+        except NRPURLPolicyError as error:
+            raise forms.ValidationError(str(error)) from None
+        return normalized
+
+    def _offer_background_models(self):
+        field = self.fields.get("background_model")
+        if field is None:
+            return
+        if self.instance._state.adding:
+            field.help_text = _(
+                "Save the key first; this then lists the models its gateway serves."
+            )
+            return
+
+        options = litellm_key_service.background_model_options(self.instance)
+        if not options.models:
+            field.help_text = _(
+                "Could not load this gateway's models (%(error)s). Enter a model id."
+            ) % {"error": options.error or _("no models returned")}
+            return
+
+        current = self.instance.background_model
+        choices = [("", _("DARE default (billed to each member's DARE wallet)"))]
+        choices += [(name, f"{name} (recommended)") for name in options.recommended]
+        choices += [
+            (name, name) for name in options.models if name not in options.recommended
+        ]
+        if current and current not in options.models:
+            choices.append((current, f"{current} (not served by this gateway)"))
+        field.widget = forms.Select(choices=choices)
+        field.help_text = _(
+            "Used for conversation titles, summaries, memory, and retrieval query "
+            "analysis, billed to this gateway. DARE default bills members' DARE "
+            "wallets, which fails silently when they are empty."
+        )
+
+
 @admin.register(LiteLLMKey)
 class LiteLLMKeyAdmin(admin.ModelAdmin):
     """
@@ -494,6 +605,7 @@ class LiteLLMKeyAdmin(admin.ModelAdmin):
         context is enforced).
     """
 
+    form = LiteLLMKeyAdminForm
     list_display = (
         "label",
         "source",
@@ -510,7 +622,13 @@ class LiteLLMKeyAdmin(admin.ModelAdmin):
         "assigned_user__email",
         "source_group__access_code",
     )
-    readonly_fields = ("created_at", "updated_at")
+    readonly_fields = (
+        "gateway_spend",
+        "gateway_max_budget",
+        "gateway_reported_at",
+        "created_at",
+        "updated_at",
+    )
     actions = ["revoke_selected"]
     raw_id_fields = ("owner_user", "assigned_user", "source_group", "created_by")
 
@@ -526,6 +644,20 @@ class LiteLLMKeyAdmin(admin.ModelAdmin):
                     "source_group",
                     "expires_at",
                 )
+            },
+        ),
+        (
+            _("Gateway report"),
+            {
+                "fields": (
+                    "gateway_spend",
+                    "gateway_max_budget",
+                    "gateway_reported_at",
+                ),
+                "description": _(
+                    "The gateway's own figures, read from its responses. Compare "
+                    "with DARE's per-member estimates on the group wallet page."
+                ),
             },
         ),
         (

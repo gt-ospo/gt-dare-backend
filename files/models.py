@@ -6,6 +6,7 @@ from django.utils.translation import gettext_lazy as _
 
 from common.managers import ActiveObjectsManager
 from common.models import BaseModel, TimeStampMixin
+from core.storage.availability import ensure_storage_available
 from core.storage.constants import StorageBackendChoice
 from core.storage.fields import DynamicStorageFileField
 from core.services.document_embedding_profiles import GRANITE
@@ -308,6 +309,7 @@ class File(BaseModel):
         ]
 
     def delete(self, *args, **kwargs):
+        ensure_storage_available(self)
         if self.embedding_model != GRANITE:
             # The pre-delete signal confirms SPIN index cleanup. Keep the
             # original bytes if the index store is unavailable.
@@ -734,3 +736,44 @@ class SpinEmbeddingCall(TimeStampMixin):
 
     def __str__(self):
         return f"SPIN embedding call {self.pk} ({self.state})"
+
+
+class SandboxUpload(TimeStampMixin):
+    """A DARE file already uploaded to a provider's code sandbox.
+
+    Keyed by credential fingerprint because provider files belong to the
+    account whose key uploaded them.
+    """
+
+    file = models.ForeignKey(
+        File,
+        on_delete=models.CASCADE,
+        related_name="sandbox_uploads",
+        help_text="DARE file the provider copy was made from.",
+    )
+    provider = models.CharField(
+        max_length=32, help_text="Provider that holds the copy (e.g. 'openai')."
+    )
+    credential_fingerprint = models.CharField(
+        max_length=64,
+        help_text="SHA-256 prefix of the API key that owns the provider copy.",
+    )
+    provider_file_id = models.CharField(
+        max_length=128, help_text="Provider's id for the uploaded copy."
+    )
+    expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the provider deletes the copy; empty if it never expires.",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["file", "provider", "credential_fingerprint"],
+                name="unique_sandbox_upload_per_credential",
+            )
+        ]
+
+    def __str__(self):
+        return f"File {self.file_id} -> {self.provider}:{self.provider_file_id}"

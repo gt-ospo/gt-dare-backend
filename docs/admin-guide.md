@@ -96,8 +96,9 @@ Keep DEBUG off and retain the deployment's network restrictions.
    that administrator approval is pending; verification alone does not allow sign-in.
 4. A selected approver approves or declines the request as described below. Approval
    and verification can occur in either order. Approval before verification sends an
-   approval email explaining the remaining verification step. When both complete,
-   DARE activates the account and sends an account-ready email.
+   approval email explaining the remaining verification step. With the normal email
+   verification path, DARE activates the account when both are complete and sends an
+   account-ready email.
 5. The applicant signs in with the email and password chosen at registration. No
    code is issued to the applicant for this path. Approval does not grant admin rights.
 
@@ -113,6 +114,31 @@ For an ordinary code-free account:
 The signup-pending page has **Resend** for verification mail. Use the browser where
 registration was submitted. A missing email should be investigated through delivery
 configuration and logs, not routinely bypassed by marking an address verified.
+
+#### Manual verification and activation (proposed)
+
+> These two actions are available only if the proposed two-action admin change has
+> been integrated. Their availability in any deployed environment has not been verified.
+
+Use email verification links whenever possible. Before manually verifying an address,
+confirm the person's email ownership through an approved process and check the request
+and account state. These actions require permission to change users.
+
+1. In **Users → Users**, select the intended account and choose **Mark email verified**.
+   This verifies the address only; it does not approve or activate the account. If the
+   address cannot be verified, review the warning and resolve the conflict first.
+2. For an approved, verified registration, select the account and, only if you intend
+   to enable it, choose **Activate approved, verified registrations (enables eligible
+   inactive accounts)**. The action applies the existing approval, verification and
+   access-group checks; pending or declined requests are not activated.
+3. Check the action result and the account's active state. An activation notification
+   is queued when activation succeeds; check delivery separately. Accounts already
+   activated and later disabled are not reactivated by this action.
+
+A manual disable before first activation is not recorded separately from ordinary
+initial inactivity. Confirm the reason for inactivity before selecting activation.
+Normal email-link verification after approval, or approval after email verification,
+still uses the existing automatic activation path and retains this limitation.
 
 #### Path B: request an invitation before registering
 
@@ -482,4 +508,4 @@ python manage.py shell
 | Token cost off | Verify `input_token_rate_per_million` / `output_token_rate_per_million` on the model record |
 | Access code rejected | Admin → access code group → verify expiry and remaining uses |
 
-For deeper issues, see [DEPLOYMENT.md § Troubleshooting](../DEPLOYMENT.md#troubleshooting).
+For deeper issues, see [deployment troubleshooting](how-to/deploy.md#troubleshooting).

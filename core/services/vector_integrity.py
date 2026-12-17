@@ -12,8 +12,12 @@ class VectorIntegrityError(ValueError):
 
 
 def validate_embedding(vector, dimension=VECTOR_DIMENSION):
-    if not isinstance(vector, (list, tuple)) or len(vector) != dimension:
+    if not isinstance(vector, (list, tuple)) or not vector:
         raise VectorIntegrityError("Embedding has an incorrect dimension or is empty")
+    if len(vector) != dimension:
+        raise VectorIntegrityError(
+            f"Embedding has {len(vector)} dimensions; expected {dimension}"
+        )
     if any(
         isinstance(value, bool)
         or not isinstance(value, Real)
