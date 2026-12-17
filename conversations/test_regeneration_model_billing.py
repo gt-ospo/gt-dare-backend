@@ -13,11 +13,17 @@ from conversations.constants import SenderType
 from conversations.models import Conversation, LLM, Message
 from conversations.services.message_coordinator import MessageCoordinator
 from core.services.dtos import LLMDescriptor
+from core.services.sb_client import BotBillingConfig
+from feature_flags.models import FeatureFlag
 from users.models import User
 
 
 class RegenerationModelBillingTests(TransactionTestCase):
     def setUp(self):
+        # TransactionTestCase flushes flags seeded by migrations between tests.
+        FeatureFlag.objects.update_or_create(
+            key="enable_litellm_wallet", defaults={"default_enabled": True}
+        )
         self.user = User.objects.create_user(
             email="regenerate@example.test", password="test"
         )
@@ -77,13 +83,9 @@ class RegenerationModelBillingTests(TransactionTestCase):
             )(message_obj, "new response", {"input_tokens": 10, "output_tokens": 10})
 
         coordinator._run_generation = AsyncMock(side_effect=finish)
-        with patch(
-            "core.services.turn_dispatch_snapshot.is_flag_enabled_for_user",
-            return_value=True,
-        ):
-            result = async_to_sync(coordinator.handle_regenerate_response)(
-                {"message_id": self.previous.pk}, model_id="selected"
-            )
+        result = async_to_sync(coordinator.handle_regenerate_response)(
+            {"message_id": self.previous.pk}, model_id="selected"
+        )
         return coordinator, result
 
     def transactions(self):
@@ -174,6 +176,20 @@ class RegenerationModelBillingTests(TransactionTestCase):
         )
 
     def test_bot_and_audio_regeneration_leave_legacy_model_fields_unchanged(self):
+        # Supply only the remote bot configuration. Run the real dispatch checks.
+        self.enterContext(
+            patch(
+                "core.services.sb_client.SocraticBooksClient.get_bot_billing_config",
+                return_value=BotBillingConfig(
+                    bot_id=17,
+                    owner_dare_user_id=self.user.pk,
+                    budget=None,
+                    budget_used=Decimal("0"),
+                    is_publicly_deployed=False,
+                    is_active=True,
+                ),
+            )
+        )
         audio = LLM.objects.create(
             name="audio",
             identifier="audio-test",
@@ -217,6 +233,7 @@ class RegenerationModelBillingTests(TransactionTestCase):
                 async_to_sync(coordinator.handle_regenerate_response)(
                     {"message_id": self.previous.pk}, model_id="selected"
                 )
+                coordinator._run_generation.assert_awaited_once()
                 passed_message = coordinator._run_generation.await_args.kwargs[
                     "message_obj"
                 ]

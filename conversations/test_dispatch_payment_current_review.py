@@ -14,6 +14,7 @@ from conversations.services.message_coordinator import (
     MessageCoordinator,
     BOT_OWNER_ALLOWANCE_USED,
 )
+from feature_flags.models import FeatureFlag
 from users.constants import AuthSourceChoice
 from users.models import AccessCodeGroup
 
@@ -77,6 +78,10 @@ class PaymentMappingCompatibility(SimpleTestCase):
 
 class ActualSnapshotCap(TransactionTestCase):
     def test_actual_group_cap_during_capture_refuses_before_messages(self):
+        # Earlier transaction tests can flush the migration's wallet flag.
+        FeatureFlag.objects.update_or_create(
+            key="enable_litellm_wallet", defaults={"default_enabled": True}
+        )
         owner = make_user("owner@example.invalid")
         group = AccessCodeGroup.objects.create(
             access_code="SYNTHETIC-CAP", max_capacity=3
