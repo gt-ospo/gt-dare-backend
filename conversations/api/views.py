@@ -11,7 +11,7 @@ import markdown
 import weasyprint
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, OuterRef, Q, Subquery
+from django.db.models import Count, OuterRef, Q, Subquery, UUIDField
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.template.loader import render_to_string
@@ -127,7 +127,10 @@ class ConversationViewSet(ConversationSharingMixin, viewsets.ModelViewSet):
         ).order_by("-created_at")
         return queryset.annotate(
             _fallback_llm_id=Subquery(latest_llm),
-            _last_litellm_key_id=Subquery(latest_answer.values("litellm_key_id")[:1]),
+            # Read the FK as a UUID so the picker gets the same ID on SQLite and PostgreSQL.
+            _last_litellm_key_id=Subquery(
+                latest_answer.values("litellm_key_id")[:1], output_field=UUIDField()
+            ),
             _last_litellm_model=Subquery(
                 latest_answer.values("litellm_model_name")[:1]
             ),

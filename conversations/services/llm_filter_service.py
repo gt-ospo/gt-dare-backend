@@ -7,7 +7,7 @@ plus a `WalletMeta` block for the FE empty-state UX. `filter_for_bot(bot_id,
 owner, base_qs)` lists what an owner can save on a bot, each entry tagged with
 who pays for it (``paid_by``).
 
-DARE wallets keep returning the existing access-code-group filtered catalog.
+The active DARE picker intersects group access with configured providers.
 BYO wallets are filtered to the providers the user has populated keys for.
 LITELLM wallets return synthetic entries from the proxy probe.
 
@@ -38,6 +38,7 @@ from billing.wallet_router import (
 )
 from conversations.constants import Provider
 from conversations.models import LLM
+from core.services.api_key_service import get_all_configured_providers
 from core.services.dtos.llm_descriptor_dto import (
     litellm_picker_id,
     split_litellm_picker_id,
@@ -253,7 +254,9 @@ def filter_for_active_wallet(user, base_qs) -> Tuple[List[Dict[str, Any]], Walle
             key = LiteLLMKey.objects.filter(pk=resolved.ref_id).first()
         return _filter_for_litellm(key)
 
-    return _filter_for_dare(base_qs)
+    # Only the active DARE chat catalog needs system credentials. Personal
+    # keys, sponsored bots and historical model names keep their own scopes.
+    return _filter_for_dare(base_qs.filter(provider__in=get_all_configured_providers()))
 
 
 # === Bot-scope filter =======================================================

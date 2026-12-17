@@ -25,6 +25,7 @@ import logging
 from typing import Optional
 
 from asgiref.sync import sync_to_async
+from django.db.models import Case, When
 
 from billing.constants import UserWalletPreferenceTypeChoice
 from billing.exceptions import PaymentRequiredError
@@ -128,13 +129,25 @@ def has_provider_api_key(provider: str) -> bool:
         return False
 
 
-def get_all_configured_providers() -> list:
-    """Get list of all providers that have API keys configured."""
-    configured = []
-    for provider in Provider:
-        if has_provider_api_key(provider.value):
-            configured.append(provider.value)
-    return configured
+def get_all_configured_providers() -> list[str]:
+    """Check key presence for the picker without loading encrypted key values.
+
+    An active database row takes precedence over environment settings, as in
+    get_provider_api_key_sync. Only dispatch verifies the credential itself.
+    """
+    stored = dict(
+        ProviderAPIKey.active_objects.annotate(
+            key_present=Case(When(api_key="", then=False), default=True)
+        ).values_list("provider", "key_present")
+    )
+    return [
+        provider.value
+        for provider in Provider
+        if provider == Provider.LLAMA
+        or stored.get(
+            provider.value, bool((_get_env_api_key(provider.value) or "").strip())
+        )
+    ]
 
 
 # ===== User-aware dispatch path =====
