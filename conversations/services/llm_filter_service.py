@@ -193,7 +193,7 @@ def _filter_for_litellm(litellm_key) -> Tuple[List[Dict[str, Any]], WalletMeta]:
     entries = [
         _litellm_entry(litellm_key, model.name)
         for model in cached.models
-        if getattr(model, 'supports_chat', None) is not False
+        if getattr(model, "supports_chat", None) is not False
     ]
     providers = sorted({e["provider"] for e in entries})
     return entries, _litellm_meta(
