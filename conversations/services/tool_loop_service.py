@@ -231,6 +231,7 @@ class ToolLoopService:
             round_thinking_blocks: List[Dict[str, str]] = []
             round_provider_content: Dict[int, Dict[str, Any]] = {}
             round_stop_reason = None
+            provisional_usage = None
             logger.info(
                 "[journey] mid=%s round %d start (tools=%s)",
                 turn_key,
@@ -321,9 +322,9 @@ class ToolLoopService:
                     elif event.kind is StreamEventKind.USAGE and event.usage:
                         observed_usage = dict(event.usage)
                         if observed_usage.get("provisional"):
-                            # Interim counts only matter if the turn is
-                            # stopped; the final frame replaces them.
-                            usage.observe(round_index, observed_usage)
+                            # Only a user stop needs these counts for display.
+                            # A timeout must never settle an interim frame.
+                            provisional_usage = observed_usage
                             continue
                         if round_thinking:
                             observed_usage["thinking_summary"] = round_thinking
@@ -379,15 +380,16 @@ class ToolLoopService:
                 # unwound at its await, closing the HTTP stream. Return the
                 # partial turn so the host can persist what was streamed.
                 result.cancelled = True
-                usage.observe(
-                    round_index,
-                    estimate_usage(
-                        messages,
-                        tools,
-                        round_text + round_thinking,
-                        observed=usage.round_usage(round_index),
-                    ),
-                )
+                if not usage.round_usage(round_index):
+                    usage.observe(
+                        round_index,
+                        estimate_usage(
+                            messages,
+                            tools,
+                            round_text + round_thinking,
+                            observed=provisional_usage,
+                        ),
+                    )
                 logger.info(
                     "[journey] mid=%s cancelled mid-stream (round %d)",
                     turn_key,

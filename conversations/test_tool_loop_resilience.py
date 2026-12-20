@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from django.test import SimpleTestCase
 from django.utils import timezone
@@ -115,6 +116,76 @@ class ToolLoopResilienceTests(SimpleTestCase):
         )
 
         self.assertEqual(result.text, "Hello world\n\nDone")
+
+    async def _interrupt_stream(self, error, *, confirmed=False):
+        async def stream_round(*args, **kwargs):
+            yield LLMStreamEvent.text_delta("Partial")
+            yield LLMStreamEvent.usage_frame(
+                {
+                    "input_tokens": 1000,
+                    "output_tokens": 100,
+                    "cached_input_tokens": 300,
+                    "provisional": True,
+                }
+            )
+            if confirmed:
+                yield LLMStreamEvent.usage_frame(
+                    {
+                        "input_tokens": 1100,
+                        "output_tokens": 150,
+                        "cached_input_tokens": 200,
+                    }
+                )
+            raise error
+
+        prepared = SimpleNamespace(
+            messages=[],
+            tools=None,
+            memory_context=[],
+            context_trace=None,
+            llm=SimpleNamespace(identifier="test-model", provider="gemini"),
+        )
+        service = ToolLoopService(
+            SimpleNamespace(
+                prepare_chat=AsyncMock(return_value=prepared),
+                stream_round=stream_round,
+            )
+        )
+        return await service.run(
+            request=SimpleNamespace(),
+            binding=_binding(
+                SimpleNamespace(id=9, created_at=timezone.now()), AsyncMock()
+            ),
+            retrieval_scope=None,
+        )
+
+    async def test_timeout_preserves_text_without_billing_interim_counts(self):
+        result = await self._interrupt_stream(TimeoutError())
+        self.assertTrue(result.timed_out)
+        self.assertEqual(result.text, "Partial")
+        self.assertIsNone(result.token_usage)
+        self.assertEqual(result.usage_breakdown, [])
+
+    async def test_stop_with_fully_reported_interim_counts_is_display_only(self):
+        result = await self._interrupt_stream(asyncio.CancelledError())
+        self.assertTrue(result.cancelled)
+        self.assertEqual(result.text, "Partial")
+        self.assertIsNone(result.token_usage)
+        (detail,) = result.usage_breakdown
+        self.assertFalse(detail["estimated"])
+        self.assertTrue(detail["unconfirmed"])
+        self.assertEqual(detail["input_tokens"], 1000)
+        self.assertEqual(detail["output_tokens"], 100)
+        self.assertNotIn("cached_input_tokens", detail)
+
+    async def test_stop_keeps_confirmed_counts_once(self):
+        result = await self._interrupt_stream(asyncio.CancelledError(), confirmed=True)
+        self.assertTrue(result.cancelled)
+        self.assertEqual(result.token_usage["total_tokens"], 1250)
+        self.assertEqual(result.token_usage["cached_input_tokens"], 200)
+        (detail,) = result.usage_breakdown
+        self.assertEqual(detail["cached_input_tokens"], 200)
+        self.assertNotIn("unconfirmed", detail)
 
     async def test_idle_timeout_returns_partial_turn(self):
         # Regression: a stalled stream used to raise out of run(), and the

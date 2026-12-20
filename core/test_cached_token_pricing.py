@@ -133,14 +133,23 @@ class CachedTokenExtractionTests(SimpleTestCase):
     def test_estimates_are_visible_but_do_not_increase_billed_tokens(self):
         usage = UsageAccumulator()
         usage.observe(1, {"input_tokens": 21, "output_tokens": 9})
-        reported = {"input_tokens": 7, "output_tokens": 1, "provisional": True}
+        reported = {
+            "input_tokens": 7,
+            "output_tokens": 1,
+            "provisional": True,
+            "cached_input_tokens": 5,
+            "cost": 1,
+        }
         usage.observe(2, reported)
         usage.observe(2, estimate_usage([], None, "one two three four", reported))
 
         self.assertEqual(
             usage.totals(),
-            {"input_tokens": 28, "output_tokens": 10, "total_tokens": 38},
+            {"input_tokens": 21, "output_tokens": 9, "total_tokens": 30},
         )
+        self.assertNotIn("cached_input_tokens", usage.breakdown()[1])
+        self.assertNotIn("cost", usage.breakdown()[1])
+        self.assertTrue(usage.breakdown()[1]["unconfirmed"])
         self.assertEqual(usage.breakdown()[1]["estimated_fields"], ["output_tokens"])
         self.assertGreater(usage.breakdown()[1]["output_tokens"], 1)
 
