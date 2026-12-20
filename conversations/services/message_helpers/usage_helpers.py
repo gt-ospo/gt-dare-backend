@@ -42,6 +42,7 @@ class UsageAccumulator:
 
     def __init__(self) -> None:
         self._rounds: Dict[int, Dict[str, Any]] = {}
+        self._estimates: Dict[int, Dict[str, Any]] = {}
 
     def observe(self, round_index: int, usage: Optional[Dict[str, Any]]) -> None:
         """Record a usage frame for a round (latest frame wins)."""
@@ -49,6 +50,12 @@ class UsageAccumulator:
             return
         if not any(usage.get(key) for key in _TOKEN_KEYS) and "cost" not in usage:
             return
+        # A stopped stream may have partial provider counts or none. Keep
+        # its local estimate for the detail view only, never for billing.
+        if usage.get("estimated"):
+            self._estimates[round_index] = usage
+            return
+        self._estimates.pop(round_index, None)
         self._rounds[round_index] = usage
 
     def totals(self) -> Dict[str, Any]:
@@ -93,7 +100,7 @@ class UsageAccumulator:
                 },
                 **({"cost": usage["cost"]} if usage.get("cost") is not None else {}),
             }
-            for round_index, usage in sorted(self._rounds.items())
+            for round_index, usage in sorted((self._rounds | self._estimates).items())
         ]
 
     def has_usage(self) -> bool:

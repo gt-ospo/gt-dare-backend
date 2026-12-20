@@ -19,9 +19,31 @@ All endpoints require JWT authentication unless noted otherwise. Include the acc
 Authorization: Bearer <access_token>
 ```
 
-Get tokens from `POST /users/api/dj-rest-auth/login/` and refresh them with `POST /users/api/dj-rest-auth/token/refresh/`.
+`POST /users/api/dj-rest-auth/login/` returns the access token as `access`.
+The browser receives the refresh token only through the
+[configured refresh cookie](configuration.md#gt-session-transition).
+GT sets HttpOnly, Secure and `SameSite=Strict` with path `/users/api/dj-rest-auth/`.
+
+- `POST /users/api/dj-rest-auth/token/refresh/` with that cookie returns a new `access` and rotates the
+  cookie. The old refresh token keeps working for 30 seconds, so a page that reloads mid-renewal is not
+  signed out. After that interval the server rejects it.
+- `POST /users/api/dj-rest-auth/logout/` with that cookie revokes the refresh token at once and clears
+  the cookie. An access token already issued stays valid until it expires.
+
+Send these requests, email verification and SSO token exchange with credentials
+(`withCredentials` in axios). Scripts need a client that keeps cookies. GT refresh
+requires the cookie. Existing GT users must sign in again after the change to
+the `dare` audience.
 
 ## Access requests and signup invitations
+
+`GET /users/api/signup-options/` is public. It returns
+`{"approvalSignupEnabled": true}` when the enabled policy has valid URLs,
+an eligible reviewer and mandatory email verification. Otherwise the value
+is false and registration requires a code. Registration and access requests
+share a limit of five attempts per client per hour by default, including
+when the policy is disabled. Use the registration API for password signup.
+The standalone allauth signup form is disabled.
 
 `POST /users/api/access-requests/` is public and rate limited. Send
 `{ "name": "Applicant", "email": "person@example.org", "reason": "Research" }`.
@@ -42,16 +64,19 @@ client origins. A supplied invalid, disabled, expired or exhausted code returns 
 Valid codes retain their role, wallet and model-group behavior and are consumed
 transactionally. Missing/blank codes require enabled access-request settings and
 create an inactive USER account plus an administrator-review request. Registration
-returns a notice and `approvalRequired` (true for this path), never login tokens.
-Email verification and administrator approval are both required for code-free users,
-in either order; the second completed gate activates the account once.
-Approval before verification queues a separate approval email with instructions to
-verify before signing in; activation queues the account-ready email. Each delivery
+returns HTTP 201 with `detail` and `approvalRequired` (true for this path).
+Registration issues no login tokens. For known email backends, registration
+and resend also report `emailDeliveryConfigured`. This flag describes minimum
+configuration and cannot confirm delivery.
+Code-free signup requires email verification and administrator approval in
+either order. Approval before verification queues a separate email explaining
+how to verify the address. Activation queues the account-ready email.
+When an administrator manually marks an approved address verified, the
+account stays inactive until the administrator explicitly activates it. Each delivery
 has visible state and can use the administrator retry action after a failure.
 An existing approved invitation without a supplied code returns an actionable
 `accessCode` error directing the applicant to their emailed invitation.
-Verification
-returns `approvalRequired` when review remains pending and issues no tokens for
+Verification returns `approvalRequired` when review remains pending and issues no tokens for
 inactive users. Both paths return 503 without creating an account or consuming a
 code if mandatory email verification is disabled. The no-code path does not grant staff/superuser privileges. Generated
 invitation expiry applies until redemption; legacy group expiry remains unchanged.
@@ -153,6 +178,59 @@ answers with the socket error `spend_limit_reached`; other paths raise
 `PaymentRequiredError` with code `LITELLM_SPEND_LIMIT_REACHED`. Every LiteLLM
 call is sent with the OpenAI `user` field set to `dare-user-<id>`, so the
 gateway can attribute spend per DARE user.
+
+## Assessment mode
+
+An assessment is a timed session on an access code group. While it runs, each
+student's account is locked to it: only assessment chats are listed, every turn
+uses the instructor's prompt, and the instructor can read the record. The code
+lives in the `assessments` app.
+
+Student endpoints:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/assessments/mine/` | `serverTime`, the `running` assessment (or `null`) and the `upcoming` ones. The master prompt is never returned. |
+| `POST /api/assessments/join/` | `{accessCode}` enrolls the signed-in user. A refusal answers 400 with `detail` and `code` (`no_assessment`, `ended`, `owner`, `unavailable`). |
+
+Owner endpoints, keyed by the access code group's id and limited to groups the
+signed-in user owns:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/assessments/owned/` | Owned groups with their assessment settings, or `null`. |
+| `PUT /api/assessments/owned/{groupId}/` | Create or replace the settings: `isActive`, `title`, `startsAt`, `endsAt`, `masterPrompt`, `savedPrompt`, `studentNote`, `allowedFeatures`. |
+| `GET /api/assessments/owned/{groupId}/participants/` | Each student with `conversationCount`, `messageCount` and `lastMessageAt`. |
+| `GET /api/assessments/owned/{groupId}/transcript/?student={userId}` | The record as flat message rows, for one student or everyone. |
+| `GET /api/assessments/owned/{groupId}/export/?student={userId}` | The record as CSV, for one student or everyone, named `transcript-<exam>-<student or all-students>-<exam date>.csv`. |
+
+`allowedFeatures` takes `web_search`, `artifacts` and `image_generation`.
+Everything else stays locked.
+
+The master prompt is written or picked. `savedPrompt` is `null` for a written
+prompt, or the id of one of the owner's saved prompts; the server then copies
+that prompt's text into `masterPrompt` and returns its name as
+`savedPromptTitle`. Chats always run under `masterPrompt`, so editing or
+deleting the saved prompt later does not change a saved assessment.
+
+While an assessment runs for a user:
+
+- A request to any route outside the list in `assessments/domain/routes.py`
+  answers 403 with `{"detail": ..., "code": "assessment_locked"}`. A new route
+  is locked until it is added to that list.
+- `GET /api/conversations/` and the message endpoints return only chats made
+  inside the assessment. A chat's `assessment` field holds its assessment's id.
+- `GET /api/feature-flags/me/` reports every flag off except those listed in
+  `assessments/domain/flags.py` and the flags of allowed features.
+- The model catalog follows the assessment group's model group.
+- Only the assessment group's LiteLLM key can route a chat. A student who
+  joined by code sees that key in `GET /api/billing/wallets/` for the length of
+  the assessment and is held to the group's per-member limit on it.
+- Deleting an assessment chat or message is a soft delete, and message text
+  cannot be rewritten over REST, so the record stays complete.
+
+A group has one assessment. Changing its dates reopens the same assessment
+with the chats already made in it.
 
 ## Document reprocessing and vision model selection
 

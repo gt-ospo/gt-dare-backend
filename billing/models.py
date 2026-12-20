@@ -11,6 +11,7 @@ from django.utils.translation import gettext_lazy as _
 
 from api_keys.constants import BillingModeChoice
 from api_keys.models import UserProviderAPIKey
+from assessments.services.lock import assessment_group_id
 from billing.constants import (
     DEFAULT_REFILL_AMOUNT,
     DEFAULT_REFILL_PERIOD_DAYS,
@@ -372,7 +373,9 @@ class MessageUsageAttempt(models.Model):
     """Durable identity for one generation, including regenerations."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name="usage_attempts")
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, related_name="usage_attempts"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
 
@@ -848,11 +851,15 @@ class LiteLLMKey(TimeStampMixin):
         their own self-served keys, admin-assigned individual keys, and
         ADMIN_GROUP keys of the group they belong to (``access_code_group``)
         or own (``group_owner``). An owner runs the course on the same key as
-        its members without having to join it.
+        its members without having to join it, and a student sitting another
+        group's assessment runs it on that group's key.
         """
         now = timezone.now()
         not_expired = Q(expires_at__isnull=True) | Q(expires_at__gt=now)
-        user_group_id = getattr(user, "access_code_group_id", None)
+        group_ids = {
+            getattr(user, "access_code_group_id", None),
+            assessment_group_id(user),
+        } - {None}
 
         owned_or_assigned = (
             Q(source=LiteLLMKeySourceChoice.USER, owner_user=user)
@@ -862,10 +869,10 @@ class LiteLLMKey(TimeStampMixin):
                 source_group__group_owner=user,
             )
         )
-        if user_group_id:
+        if group_ids:
             owned_or_assigned = owned_or_assigned | Q(
                 source=LiteLLMKeySourceChoice.ADMIN_GROUP,
-                source_group_id=user_group_id,
+                source_group_id__in=group_ids,
             )
 
         return (
@@ -958,7 +965,9 @@ class MemberLimitAlert(TimeStampMixin):
         null=True,
         blank=True,
         verbose_name=_("Resolved At"),
-        help_text=_("When a limit change let the member send again; empty while blocked."),
+        help_text=_(
+            "When a limit change let the member send again; empty while blocked."
+        ),
     )
 
     class Meta:
@@ -978,10 +987,10 @@ class MemberLimitAlert(TimeStampMixin):
 
 class UserWalletPreference(TimeStampMixin):
     """
-    Per-user pointer to the active wallet for routing LLM calls. Created lazily
-    on first read with default DARE so existing users keep the current behaviour
-    with no data migration. The router (`billing.wallet_router`) consults this
-    on every call; admin-side changes self-heal here on the next request.
+    Per-user pointer to the active wallet for routing LLM calls. Created with
+    default DARE when the user is created. The router (`billing.wallet_router`)
+    consults this on every call; admin-side changes self-heal here on the next
+    request.
     """
 
     user = models.OneToOneField(
@@ -1111,7 +1120,9 @@ class UserWalletPreference(TimeStampMixin):
                 )
 
     def save(self, *args, **kwargs):
-        self.full_clean()
+        # The one-per-user rule is left to the database so a concurrent insert
+        # raises IntegrityError, which get_or_create retries as a lookup.
+        self.full_clean(validate_unique=False)
         super().save(*args, **kwargs)
 
     @classmethod

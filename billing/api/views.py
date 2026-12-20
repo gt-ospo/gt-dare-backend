@@ -818,9 +818,16 @@ class BillingViewSet(viewsets.ViewSet):
             str(row.litellm_key_id): row.total_reference_amount
             for row in LiteLLMSpend.objects.filter(user=user)
         }
-        spend_limit = WalletService.get_litellm_spend_limit(user)
+        # A group key carries the user's limit on that group: their own, or
+        # the one whose assessment they are sitting.
+        spend_limits = {}
         for key in litellm_qs:
-            group_name = key.source_group.access_code if key.source_group else None
+            group = key.source_group
+            group_name = group.access_code if group else None
+            if group is not None and group.pk not in spend_limits:
+                spend_limits[group.pk] = WalletService.get_litellm_spend_limit(
+                    user, group
+                )
             display_base_url, base_url_redacted = gateway_url_display_for_user(
                 key, user
             )
@@ -846,12 +853,7 @@ class BillingViewSet(viewsets.ViewSet):
                         "spend": str(
                             spend_by_key.get(str(key.pk), Decimal("0.000000"))
                         ),
-                        "spend_limit": (
-                            spend_limit
-                            if key.source_group_id is not None
-                            and key.source_group_id == user.access_code_group_id
-                            else None
-                        ),
+                        "spend_limit": spend_limits.get(key.source_group_id),
                     },
                 }
             )
@@ -1107,7 +1109,9 @@ class LiteLLMKeyViewSet(
                 "ok": result.ok,
                 "models": result.model_names,
                 "chat_models": result.chat_model_names,
-                "recommended_models": recommend_background_models(result.chat_model_names),
+                "recommended_models": recommend_background_models(
+                    result.chat_model_names
+                ),
                 "error": result.error,
             }
         ).data

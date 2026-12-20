@@ -5,8 +5,8 @@ from typing import Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from channels.db import database_sync_to_async
-from django.db import DatabaseError, transaction
 from django.conf import settings
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
 from conversations.models import Snippet
@@ -19,8 +19,8 @@ from core.config.processing import (
 )
 from core.config.vector_db import get_user_namespace
 from core.helpers.embeddings import EmbeddingClient
-from core.services.document_enrichment_service import DocumentEnrichmentService
 from core.services.document_embedding_profiles import GRANITE, SPIN_PROFILES
+from core.services.document_enrichment_service import DocumentEnrichmentService
 from core.services.document_parsers.pdf_outline import extract_pdf_outline
 from core.services.document_parsing_service import DocumentParsingService
 from core.services.document_text_sanitizer import sanitize_document_text
@@ -52,15 +52,16 @@ from core.services.vector_integrity import (
 from core.services.vector_service import get_document_vector_service, get_vector_service
 from files.constants import DocumentProcessingMode
 from files.models import File, VectorIndexAttempt
-from files.services.document_map_service import DocumentMapService
-from files.services.spin_document_embedding_client import SpinDocumentEmbeddingClient
 from files.services.document_embedding_search import (
     DocumentEmbeddingAccessError,
     interleave_space_rankings,
     search_document_spaces,
 )
-from workflows.models import WorkflowStepSnippet
+from files.services.document_map_service import DocumentMapService
+from files.services.spin_document_embedding_client import SpinDocumentEmbeddingClient
+from knowledge_graph.services.ingest_hook import sync_clusters_after_ingest
 from users.constants import VectorDBChoice
+from workflows.models import WorkflowStepSnippet
 
 logger = logging.getLogger(__name__)
 
@@ -358,7 +359,14 @@ class DocumentProcessor:
                         file.embedding_connection_id = embedding_connection_id
                         file.spin_index_unavailable = False
                         persist_ingestion_file(
-                            file, ["index_generation", "vector_db_source", "embedding_model", "embedding_connection_id", "spin_index_unavailable"]
+                            file,
+                            [
+                                "index_generation",
+                                "vector_db_source",
+                                "embedding_model",
+                                "embedding_connection_id",
+                                "spin_index_unavailable",
+                            ],
                         )
                     self.index_attempt.status = "published" if vectors else "empty"
                     self.index_attempt.save()
@@ -386,6 +394,7 @@ class DocumentProcessor:
                             previous_model,
                         )
                     )
+                transaction.on_commit(lambda: sync_clusters_after_ingest(file.user_id))
 
             if owns_journey:
                 journey.complete_attempt()

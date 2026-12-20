@@ -9,7 +9,7 @@ from api_keys.models import UserProviderAPIKey
 from billing.constants import LiteLLMKeySourceChoice, UserWalletPreferenceTypeChoice
 from billing.models import LiteLLMKey, Transaction, UserWalletPreference, Wallet
 from conversations.constants import SenderType
-from conversations.models import Conversation, LLM, Message
+from conversations.models import LLM, Conversation, Message
 from conversations.services.message_coordinator import MessageCoordinator
 from conversations.services.tool_loop_binding import (
     ChatBillingGate,
@@ -22,8 +22,8 @@ from core.services.turn_dispatch_snapshot import (
     TurnDispatchSnapshot,
     capture_turn_dispatch,
 )
-from users.models import User
 from users.constants import AuthSourceChoice
+from users.models import User
 
 
 class TurnDispatchSnapshotTests(TestCase):
@@ -58,6 +58,25 @@ class TurnDispatchSnapshotTests(TestCase):
             source=LiteLLMKeySourceChoice.USER,
             owner_user=user,
             created_by=user,
+        )
+
+    def test_cancelled_proxy_turn_without_usage_does_not_record_spend(self):
+        conversation = Conversation.active_objects.create(user=self.user)
+        message = Message.active_objects.create(
+            conversation=conversation,
+            sender_type=SenderType.AI_ASSISTANT,
+            litellm_key=self.key_a,
+            litellm_model_name="model-a",
+        )
+        BillingService().finalize_ai_message(
+            message, "Generation stopped", {"web_search_sources": ["source"]}
+        )
+        message.refresh_from_db()
+        self.assertEqual(message.message, "Generation stopped")
+        self.assertFalse(
+            Transaction.objects.filter(
+                user=self.user, billing_mode=BillingModeChoice.LITELLM
+            ).exists()
         )
 
     def active_key(self, key):

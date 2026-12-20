@@ -52,6 +52,10 @@ class ActiveWalletCatalogTests(TestCase):
         self.assertIn("test-gemini", str(history.data))
         self.assertEqual(self.base.count(), 5)
 
+    def test_vertex_models_do_not_need_platform_api_keys(self):
+        with patch.object(env, "VERTEX_PROVIDERS", {"gemini", "claude"}):
+            self.assertEqual(self.catalog(), {"custom", "llama", "gemini", "claude"})
+
     def test_database_and_environment_follow_configuration(self):
         key = ProviderAPIKey.active_objects.create(
             provider="openai", api_key="synthetic"

@@ -8,7 +8,11 @@ from django.db import transaction as db_transaction
 from django.db.models import F
 
 from api_keys.constants import BillingModeChoice
-from billing.constants import TransactionSourceChoice, TransactionTypeChoice, UserWalletPreferenceTypeChoice
+from billing.constants import (
+    TransactionSourceChoice,
+    TransactionTypeChoice,
+    UserWalletPreferenceTypeChoice,
+)
 from billing.exceptions import PaymentRequiredError
 from billing.models import LiteLLMSpend, Transaction, Wallet
 from billing.wallet_router import (
@@ -54,7 +58,10 @@ def tracks_free_dare_wallet_usage(conversation, user, message_obj, llm) -> bool:
         and llm is not None
         and llm.input_token_rate_per_million == 0
         and llm.output_token_rate_per_million == 0
-        and (llm.cached_input_token_rate_per_million is None or llm.cached_input_token_rate_per_million == 0)
+        and (
+            llm.cached_input_token_rate_per_million is None
+            or llm.cached_input_token_rate_per_million == 0
+        )
     )
 
 
@@ -168,7 +175,11 @@ class BillingService:
             return False
 
     async def check_streaming_credit_usage(
-        self, user: "User", llm: LLM, token_usage: Dict, platform: str = None,
+        self,
+        user: "User",
+        llm: LLM,
+        token_usage: Dict,
+        platform: str = None,
         wallet_type=None,
     ) -> tuple:
         """
@@ -465,7 +476,12 @@ class BillingService:
         )
 
     def finalize_ai_message(
-        self, message_obj: Message, ai_response: str, token_usage: Dict, *, usage_attempt_id=None
+        self,
+        message_obj: Message,
+        ai_response: str,
+        token_usage: Dict,
+        *,
+        usage_attempt_id=None,
     ) -> Message:
         """
         Finalize AI message and handle billing.
@@ -506,6 +522,11 @@ class BillingService:
                 # Transaction row for attribution + Recent Transactions
                 # visibility, and an EcoLogits energy estimate from the proxy model name.
                 if message_obj.litellm_key_id is not None:
+                    if not (message_obj.input_tokens or message_obj.output_tokens):
+                        # A stopped turn can carry sources with no usage frame.
+                        message_obj.cost = cost
+                        message_obj.save()
+                        return message_obj
                     reference_llm = reference_rates(message_obj.litellm_model_name)
                     # Resolved before the transaction opens: it may call SB.
                     bot_owner = (
@@ -555,24 +576,42 @@ class BillingService:
                     user = conversation.user
                     if (
                         cost == Decimal("0")
-                        and tracks_free_dare_wallet_usage(conversation, user, message_obj, llm)
+                        and tracks_free_dare_wallet_usage(
+                            conversation, user, message_obj, llm
+                        )
                         and (message_obj.input_tokens or message_obj.output_tokens)
                     ):
                         from billing.models import MessageUsageAttempt
 
                         with db_transaction.atomic():
                             # Serialize discovery for callers holding a reloaded message.
-                            Message._base_manager.select_for_update().get(pk=message_obj.pk)
-                            attempt_id = usage_attempt_id or getattr(message_obj, "_usage_attempt_id", None)
-                            attempts = MessageUsageAttempt.objects.filter(message_id=message_obj.pk)
+                            Message._base_manager.select_for_update().get(
+                                pk=message_obj.pk
+                            )
+                            attempt_id = usage_attempt_id or getattr(
+                                message_obj, "_usage_attempt_id", None
+                            )
+                            attempts = MessageUsageAttempt.objects.filter(
+                                message_id=message_obj.pk
+                            )
                             if attempt_id is not None:
                                 if not attempts.filter(pk=attempt_id).exists():
-                                    raise ValidationError("Unknown usage attempt for this message")
+                                    raise ValidationError(
+                                        "Unknown usage attempt for this message"
+                                    )
                             else:
                                 ids = list(attempts.values_list("pk", flat=True)[:2])
                                 if len(ids) > 1:
-                                    raise ValidationError("Usage attempt ID is required for regenerated messages")
-                                attempt_id = ids[0] if ids else MessageUsageAttempt.objects.create(message_id=message_obj.pk).pk
+                                    raise ValidationError(
+                                        "Usage attempt ID is required for regenerated messages"
+                                    )
+                                attempt_id = (
+                                    ids[0]
+                                    if ids
+                                    else MessageUsageAttempt.objects.create(
+                                        message_id=message_obj.pk
+                                    ).pk
+                                )
                             message_obj._usage_attempt_id = attempt_id
                             _, created = Transaction.objects.get_or_create(
                                 usage_attempt_id=attempt_id,
@@ -585,10 +624,15 @@ class BillingService:
                                     "message": f"Message {message_obj.id}: {message_obj.message[:100]}",
                                     "input_tokens": message_obj.input_tokens,
                                     "output_tokens": message_obj.output_tokens,
-                                    "cached_input_tokens": cached_prompt_tokens(message_obj),
+                                    "cached_input_tokens": cached_prompt_tokens(
+                                        message_obj
+                                    ),
                                     "billing_mode": (
                                         BillingModeChoice.WALLET
-                                        if getattr(message_obj, "_dispatch_snapshot", None) is not None
+                                        if getattr(
+                                            message_obj, "_dispatch_snapshot", None
+                                        )
+                                        is not None
                                         else user.billing_mode
                                     ),
                                     "platform": conversation.source,
@@ -636,7 +680,8 @@ class BillingService:
                         uses_external_key = (
                             snapshot.wallet_type == UserWalletPreferenceTypeChoice.BYO
                             if snapshot is not None
-                            else user is not None and user.billing_mode == BillingModeChoice.OWN_API
+                            else user is not None
+                            and user.billing_mode == BillingModeChoice.OWN_API
                         )
                         if uses_external_key:
                             # User is using their own API key - create tracking transaction with $0

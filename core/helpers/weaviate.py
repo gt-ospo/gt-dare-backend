@@ -6,6 +6,8 @@ import weaviate
 from django.conf import settings
 from weaviate.classes.config import Configure, DataType, Property
 
+from core.services.embedding_settings import active_embedding
+
 logger = logging.getLogger(__name__)
 
 HEALTH_PAGE_SIZE = 500
@@ -29,9 +31,7 @@ FILE_TYPE_PROPERTY = Property(
 
 class WeaviateClient:
     def __init__(self, collection_name=None, strict_deletion=False):
-        self.collection_name = collection_name or settings.WEAVIATE.get(
-            "COLLECTION_NAME", "Document"
-        )
+        self.collection_name = collection_name or active_embedding().collection
         self.strict_deletion = strict_deletion
         self.client = self._connect_to_weaviate()
         self._create_collection()
@@ -180,16 +180,11 @@ class WeaviateClient:
                 # top-k candidates. Filtering the returned top-k in Python can
                 # lose every candidate from a selected file when another file
                 # (including an unselected one) dominates the user's corpus.
-                # One flat OR: chaining ``|`` nests a level per file, and
-                # protobuf refuses filters nested deeper than 100.
-                file_filter = weaviate.classes.query.Filter.any_of(
-                    [
-                        weaviate.classes.query.Filter.by_property("file_id").equal(
-                            str(file_id)
-                        )
-                        for file_id in file_ids
-                    ]
-                )
+                # One flat clause: chained ORs nest per file and overflow the
+                # gRPC message depth at about 100 files.
+                file_filter = weaviate.classes.query.Filter.by_property(
+                    "file_id"
+                ).contains_any([str(file_id) for file_id in file_ids])
                 query_filter = query_filter & file_filter
 
             if query_text:
@@ -331,7 +326,10 @@ class WeaviateClient:
         ):
             raise RuntimeError("Vector deletion could not be confirmed")
         remaining = collection.query.fetch_objects(filters=document_filter, limit=1)
-        if not isinstance(getattr(remaining, "objects", None), list) or remaining.objects:
+        if (
+            not isinstance(getattr(remaining, "objects", None), list)
+            or remaining.objects
+        ):
             raise RuntimeError("Vector deletion left matching objects")
 
     def list_generation_chunk_indexes(self, generation, user_id, logical_file_id):

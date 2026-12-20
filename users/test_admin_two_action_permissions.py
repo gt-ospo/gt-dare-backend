@@ -4,13 +4,14 @@ from allauth.account.models import EmailAddress
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.urls import reverse
+
 from users.access_request_models import AccessRequest
-from users.test_exact_auth_conflict_review import ExactApprovalAndVerificationTests
+from users.test_signup_approval import SignupApprovalFixture
 
 User = get_user_model()
 
 
-class TwoActionPermissionTests(ExactApprovalAndVerificationTests):
+class TwoActionPermissionTests(SignupApprovalFixture):
     def setUp(self):
         super().setUp()
         self.viewer = User.objects.create_user(

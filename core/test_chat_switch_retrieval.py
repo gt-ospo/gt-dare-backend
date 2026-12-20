@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from asgiref.sync import async_to_sync
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 
 from core.services.document_processor import DocumentProcessor
 from core.services.dtos.builder import LLMQueryRequestBuilder
@@ -27,6 +27,7 @@ def fresh_processor():
     )
 
 
+@override_settings(SPIN_DOCUMENT_EMBEDDINGS_ENABLED=False)
 class ChatSwitchRetrievalTests(SimpleTestCase):
     def setUp(self):
         # Retrieval drops deleted files with a database lookup; these tests

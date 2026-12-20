@@ -1,4 +1,5 @@
 from unittest import TestCase
+from unittest.mock import patch
 
 from core.services.document_embedding_profiles import SPIN_PROFILES, is_spin_base_url
 from core.services.vector_integrity import VectorIntegrityError, validate_embedding
@@ -25,7 +26,9 @@ class DocumentEmbeddingProfileTests(TestCase):
             with self.subTest(url=url):
                 self.assertFalse(is_spin_base_url(url))
 
-    def test_dimension_validation_retains_legacy_default(self):
+    @patch("core.services.vector_integrity.active_embedding")
+    def test_dimension_validation_retains_legacy_default(self, active_embedding):
+        active_embedding.return_value.dimensions = 3072
         validate_embedding([0.0] * 3072)
         validate_embedding([0.0] * 768, dimension=768)
         with self.assertRaises(VectorIntegrityError):

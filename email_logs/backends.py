@@ -1,11 +1,12 @@
-from django.core.mail.backends.base import BaseEmailBackend
-from django.core.mail.backends.smtp import EmailBackend as SMTPEmailBackend
-from django.core.mail.backends.console import EmailBackend as ConsoleEmailBackend
-from django.core.mail.message import EmailMessage
-from django.utils import timezone
-from core.helpers.resend_email import send_email_via_resend
-from .models import EmailLog
 from django.conf import settings
+from django.core.mail.backends.base import BaseEmailBackend
+from django.core.mail.backends.console import EmailBackend as ConsoleEmailBackend
+from django.core.mail.backends.smtp import EmailBackend as SMTPEmailBackend
+from django.utils import timezone
+
+from core.helpers.resend_email import send_email_via_resend
+
+from .models import EmailLog
 
 
 class LoggingEmailBackendMixin:
@@ -70,6 +71,7 @@ class LoggingSMTPEmailBackend(LoggingEmailBackendMixin, SMTPEmailBackend):
     """
     A custom email backend that logs emails to the EmailLog model before sending via SMTP.
     """
+
     pass
 
 
@@ -77,6 +79,7 @@ class LoggingConsoleEmailBackend(LoggingEmailBackendMixin, ConsoleEmailBackend):
     """
     A custom email backend that logs emails to the EmailLog model before sending via console.
     """
+
     pass
 
 
@@ -84,6 +87,7 @@ class LoggingResendEmailBackend(LoggingEmailBackendMixin, BaseEmailBackend):
     """
     A custom email backend that logs emails to the EmailLog model and sends them via Resend API.
     """
+
     def send_messages(self, email_messages):
         """
         Send one or more EmailMessage objects and return the number of email messages sent.
@@ -135,7 +139,7 @@ class LoggingResendEmailBackend(LoggingEmailBackendMixin, BaseEmailBackend):
             if response:
                 return 1
             return 0
-        except Exception as e:
+        except Exception:
             if not self.fail_silently:
                 raise
             return 0

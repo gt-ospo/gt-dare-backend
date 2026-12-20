@@ -3,17 +3,19 @@
 import math
 from numbers import Real
 
-from core.config.processing import VECTOR_DIMENSION
 from core.config.vector_db import create_vector_id
+from core.services.embedding_settings import active_embedding
 
 
 class VectorIntegrityError(ValueError):
     """Safe, deterministic validation failure without provider payloads."""
 
 
-def validate_embedding(vector, dimension=VECTOR_DIMENSION):
+def validate_embedding(vector, dimension=None):
     if not isinstance(vector, (list, tuple)) or not vector:
         raise VectorIntegrityError("Embedding has an incorrect dimension or is empty")
+    if dimension is None:
+        dimension = active_embedding().dimensions
     if len(vector) != dimension:
         raise VectorIntegrityError(
             f"Embedding has {len(vector)} dimensions; expected {dimension}"
@@ -29,11 +31,13 @@ def validate_embedding(vector, dimension=VECTOR_DIMENSION):
         )
 
 
-def validate_generated(vectors, chunks, file_id, user_id, dimension=VECTOR_DIMENSION):
+def validate_generated(vectors, chunks, file_id, user_id, dimension=None):
     if len(vectors) != len(chunks):
         raise VectorIntegrityError(
             "Embedding count does not match the expected chunk count"
         )
+    if dimension is None:
+        dimension = active_embedding().dimensions
     seen = set()
     for vector_id, embedding, metadata in vectors:
         index = metadata.get("chunk_index")
@@ -54,13 +58,15 @@ def validate_generated(vectors, chunks, file_id, user_id, dimension=VECTOR_DIMEN
         validate_embedding(embedding, dimension)
 
 
-def verify_stored(expected, objects, dimension=VECTOR_DIMENSION):
+def verify_stored(expected, objects, dimension=None):
     """Compare every returned identity and persisted metadata, including source text."""
     wanted = {metadata["chunk_index"]: metadata for _, _, metadata in expected}
     if len(objects) != len(wanted):
         raise VectorIntegrityError(
             "Stored generation count does not match expected chunks"
         )
+    if dimension is None:
+        dimension = active_embedding().dimensions
     seen = set()
     for obj in objects:
         metadata = obj["metadata"]

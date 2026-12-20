@@ -1,11 +1,14 @@
-from django.contrib.auth import get_user_model
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
 from config import env
 from core.config.document_parsing import HEADING_LABELS
 from core.services.document_embedding_profiles import (
-    GRANITE, SPIN_PROFILES, NewDocumentEmbeddingError, validate_new_document_embedding,
+    GRANITE,
+    SPIN_PROFILES,
+    NewDocumentEmbeddingError,
+    validate_new_document_embedding,
 )
 from files.services.document_reprocessing_service import failed_image_count
 from files.services.spin_embedding_connections import (
@@ -93,7 +96,9 @@ class FileReprocessingSerializer(serializers.Serializer):
     def validate(self, attrs):
         if {"embedding_model", "embedding_connection_id"} & self.initial_data.keys():
             raise serializers.ValidationError(
-                {"embedding_model": "Reprocessing keeps the document's original embedding model and connection."}
+                {
+                    "embedding_model": "Reprocessing keeps the document's original embedding model and connection."
+                }
             )
         if (
             attrs["action"] == DocumentReprocessingAction.REPARSE
@@ -122,11 +127,15 @@ class FileUploadEmbeddingPolicySerializer(serializers.Serializer):
 
     def to_internal_value(self, data):
         # Multipart parsers may leave either supported wire spelling unchanged.
-        for alias, name in (("embeddingModel", "embedding_model"),
-                            ("embeddingConnectionId", "embedding_connection_id")):
+        for alias, name in (
+            ("embeddingModel", "embedding_model"),
+            ("embeddingConnectionId", "embedding_connection_id"),
+        ):
             if alias in data:
                 if name in data and data.get(name) != data.get(alias):
-                    raise serializers.ValidationError({name: "Conflicting values were supplied."})
+                    raise serializers.ValidationError(
+                        {name: "Conflicting values were supplied."}
+                    )
                 data = data.copy()
                 data[name] = data.get(alias)
         return super().to_internal_value(data)
@@ -140,20 +149,32 @@ class FileUploadEmbeddingPolicySerializer(serializers.Serializer):
             if model == GRANITE:
                 if connection_id is not None:
                     raise serializers.ValidationError(
-                        {"embedding_connection_id": "Granite does not use a SPIN connection."}
+                        {
+                            "embedding_connection_id": "Granite does not use a SPIN connection."
+                        }
                     )
                 return attrs
             user = self.context["request"].user
             if not getattr(settings, "SPIN_DOCUMENT_EMBEDDINGS_ENABLED", False):
-                raise serializers.ValidationError({"embedding_model": "SPIN document search is not available yet."})
+                raise serializers.ValidationError(
+                    {"embedding_model": "SPIN document search is not available yet."}
+                )
             if user.vector_db != VectorDBChoice.WEAVIATE:
-                raise serializers.ValidationError({"embedding_model": "SPIN document embeddings require Weaviate storage."})
+                raise serializers.ValidationError(
+                    {
+                        "embedding_model": "SPIN document embeddings require Weaviate storage."
+                    }
+                )
             if connection_id is None:
-                raise serializers.ValidationError({"embedding_connection_id": "Choose your personal SPIN connection."})
+                raise serializers.ValidationError(
+                    {"embedding_connection_id": "Choose your personal SPIN connection."}
+                )
             try:
                 resolve_personal_spin_connection(user, connection_id)
             except SpinEmbeddingConnectionUnavailable as error:
-                raise serializers.ValidationError({"embedding_connection_id": str(error)}) from error
+                raise serializers.ValidationError(
+                    {"embedding_connection_id": str(error)}
+                ) from error
             return attrs
         try:
             validate_new_document_embedding(
@@ -169,6 +190,8 @@ class FileUploadOptionsSerializer(FileUploadEmbeddingPolicySerializer):
         choices=DocumentProcessingMode.choices,
         default=DocumentProcessingMode.ADVANCED,
     )
+    # The uploader's folder to save the files into; the view scopes it.
+    folder_id = serializers.IntegerField(required=False)
 
 
 class FileSerializer(serializers.ModelSerializer):
@@ -237,8 +260,8 @@ class FileSerializer(serializers.ModelSerializer):
         ]
 
     def get_embedding_connection_id(self, obj):
-        request = self.context.get("request")
-        if not request or obj.user_id != request.user.id:
+        user = getattr(self.context.get("request"), "user", None)
+        if not user or not user.id or obj.user_id != user.id:
             return None
         return str(obj.embedding_connection_id) if obj.embedding_connection_id else None
 
@@ -276,6 +299,24 @@ class FileSerializer(serializers.ModelSerializer):
         validated_data["user"] = self.context["request"].user
         file_instance = File.active_objects.create(**validated_data)
         return file_instance
+
+
+class AttachedFileSerializer(FileSerializer):
+    """A file as a chat message shows it.
+
+    The two counts are read out of the whole parsed document, which a chat
+    never displays and which costs about a megabyte per file to load.
+    """
+
+    structure_counts = None
+    failed_image_count = None
+
+    class Meta(FileSerializer.Meta):
+        fields = [
+            name
+            for name in FileSerializer.Meta.fields
+            if name not in ("structure_counts", "failed_image_count")
+        ]
 
 
 class FileStructureSerializer(serializers.ModelSerializer):

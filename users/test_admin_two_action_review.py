@@ -2,18 +2,19 @@
 
 from allauth.account.models import EmailAddress
 from django.contrib.admin.sites import site
+from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
 from django.contrib.messages.storage.fallback import FallbackStorage
-from django.contrib.auth import get_user_model
 from django.test import RequestFactory
+
 from users.access_request_constants import DeliveryKind, RequestState
 from users.access_request_models import AccessRequest, AccessRequestDelivery
-from users.test_exact_auth_conflict_review import ExactApprovalAndVerificationTests
+from users.test_signup_approval import SignupApprovalFixture
 
 User = get_user_model()
 
 
-class TwoActionReview(ExactApprovalAndVerificationTests):
+class TwoActionReview(SignupApprovalFixture):
     def action(self, name, *users):
         request = RequestFactory().post("/")
         request.user = self.reviewer

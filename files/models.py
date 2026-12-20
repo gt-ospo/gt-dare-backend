@@ -6,10 +6,10 @@ from django.utils.translation import gettext_lazy as _
 
 from common.managers import ActiveObjectsManager
 from common.models import BaseModel, TimeStampMixin
+from core.services.document_embedding_profiles import GRANITE
 from core.storage.availability import ensure_storage_available
 from core.storage.constants import StorageBackendChoice
 from core.storage.fields import DynamicStorageFileField
-from core.services.document_embedding_profiles import GRANITE
 from users.constants import VectorDBChoice
 
 from .constants import (
@@ -255,6 +255,16 @@ class File(BaseModel):
         help_text=_(
             "Parsed structure: elements in reading order with their label, page, "
             "bounding box and caption."
+        ),
+    )
+    token_counts = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name=_("Token Counts"),
+        help_text=_(
+            "Tokens in the extracted text per tokenizer, counted on first use: "
+            "'o200k' for OpenAI, '<provider>:<model>' for others. Cleared when "
+            "the text changes."
         ),
     )
     page_count = models.PositiveIntegerField(

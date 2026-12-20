@@ -18,8 +18,8 @@ from cryptography.x509.oid import NameOID
 from django.test import SimpleTestCase
 from openai import APIConnectionError
 
-from conversations.models import LLM
 from billing.constants import UserWalletPreferenceTypeChoice
+from conversations.models import LLM
 from core.services.custom_llm_service import CustomLLMService
 from core.services.dtos import LLMDescriptor, ResolvedDispatchCredentials
 from core.services.llm_service import LLMService
@@ -139,7 +139,7 @@ class SpinTLSConnectionTests(SimpleTestCase):
             wallet_type=UserWalletPreferenceTypeChoice.LITELLM,
         )
         with patch(
-            "core.services.llm_service.get_dispatch_credentials_for_user",
+            "core.services.llm_service.get_chat_dispatch_credentials",
             new=AsyncMock(return_value=credentials),
         ):
             for model in ("gemma-4-26B", "gemma-4-26B-long"):

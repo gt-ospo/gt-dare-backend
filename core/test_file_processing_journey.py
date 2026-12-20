@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from django.test import SimpleTestCase
 
+from core.services.document_embedding_profiles import GRANITE
 from core.services.document_processor import DocumentProcessor, PreparedDocumentMap
 from core.services.file_processing_journey import FileProcessingJourney
 
@@ -22,6 +23,8 @@ def make_file():
         processing_stage="parsing",
         vector_index_key="42",
         vector_db_source=None,
+        embedding_model=GRANITE,
+        embedding_connection_id=None,
         ingestion_token=None,
     )
 

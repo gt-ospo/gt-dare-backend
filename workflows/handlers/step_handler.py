@@ -5,6 +5,7 @@ Executes LLM calls with configured parameters. Pipeline pattern:
     validate → init run step → mark running → prepare message →
     call LLM → save citations → bill → mark completed → return result
 """
+
 import logging
 from typing import Any, Dict, Optional
 
@@ -13,27 +14,41 @@ from django.utils import timezone
 
 from conversations.models import LLM
 from conversations.services.tool_loop_service import ToolLoopService
-from core.services.dtos import LLMQueryRequestBuilder
 from core.services.document_embedding_profiles import GRANITE
-from core.services.llm_helpers.semantic_context_helpers import collect_embedding_file_ids
+from core.services.dtos import LLMQueryRequestBuilder
 from core.services.llm_helpers.retrieval_targets import ChatRetrievalTarget
+from core.services.llm_helpers.semantic_context_helpers import (
+    collect_embedding_file_ids,
+)
 from core.services.tool_loop.binding import ArtifactHost
 from dare_tools.services.retrieval_tool_executor import RetrievalScope
+from feature_flags.constants import ENABLE_RAG
+from feature_flags.services import is_flag_enabled_for_user
 from files.models import File
 from workflows.constants import WorkflowRunStepStatus
-from workflows.handlers.base import (ExecutionNode, NodeExecutionContext,
-                                     NodeExecutionResult)
+from workflows.handlers.base import (
+    ExecutionNode,
+    NodeExecutionContext,
+    NodeExecutionResult,
+)
 from workflows.handlers.event_emitter import EventEmitter
 from workflows.handlers.execution_base import BaseExecutionHandler
-from workflows.handlers.utils import (LLMDefaults, NodeDataValidator, NodeType,
-                                      StepMessagePreparer)
+from workflows.handlers.utils import (
+    LLMDefaults,
+    NodeDataValidator,
+    NodeType,
+    StepMessagePreparer,
+)
 from workflows.models import StepNodeData, WorkflowRun, WorkflowRunStep
 from workflows.services.citation_serialization import (
-    serialize_step_artifacts, serialize_step_citations,
-    serialize_step_tool_calls)
+    serialize_step_artifacts,
+    serialize_step_citations,
+    serialize_step_tool_calls,
+)
 from workflows.services.tool_loop_binding import WorkflowToolLoopBinding
-from workflows.services.workflow_web_search_source_service import \
-    WorkflowWebSearchSourceService
+from workflows.services.workflow_web_search_source_service import (
+    WorkflowWebSearchSourceService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +73,9 @@ class StepNodeHandler(BaseExecutionHandler):
         validate → init → start → prepare → LLM → citations → bill → complete
         """
         start_time = timezone.now()
-        emitter = EventEmitter(context.send_callback, workflow_run_id=context.workflow_run.id)
+        emitter = EventEmitter(
+            context.send_callback, workflow_run_id=context.workflow_run.id
+        )
 
         try:
             step_data = await self._validate(node)
@@ -67,7 +84,9 @@ class StepNodeHandler(BaseExecutionHandler):
             await emitter.step_started(node.id, node.label, "step", started_at)
 
             message = await self._prepare_message(step_data, context, node.id)
-            response, token_usage = await self._call_llm(step_data, message, context, run_step, emitter, node.id)
+            response, token_usage = await self._call_llm(
+                step_data, message, context, run_step, emitter, node.id
+            )
 
             await self._save_web_search_sources(run_step, token_usage)
             # A chat-driven run is billed once on the chat message, with every
@@ -78,7 +97,9 @@ class StepNodeHandler(BaseExecutionHandler):
 
             execution_time = (timezone.now() - start_time).total_seconds()
 
-            await self._emit_completed(emitter, node.id, response, token_usage, run_step)
+            await self._emit_completed(
+                emitter, node.id, response, token_usage, run_step
+            )
 
             return NodeExecutionResult(
                 success=True,
@@ -98,7 +119,9 @@ class StepNodeHandler(BaseExecutionHandler):
         """Validate and return the StepNodeData. Raises on invalid data."""
         step_data = await database_sync_to_async(lambda: node.db_node.data_object)()
 
-        if not NodeDataValidator.validate_node_data_type(step_data, StepNodeData, node.id):
+        if not NodeDataValidator.validate_node_data_type(
+            step_data, StepNodeData, node.id
+        ):
             raise ValueError(f"Invalid or missing step node data for node {node.id}")
 
         return step_data
@@ -126,28 +149,29 @@ class StepNodeHandler(BaseExecutionHandler):
         node_id: str,
     ) -> str:
         """Prepare the message for the LLM from prompt + text_input + previous results."""
+
         def _get_message_inputs():
             prompt = step_data.prompt
             return {
-                'prompt_content': prompt.content if prompt else "",
-                'text_input': step_data.text_input or "",
-                'include_context': step_data.use_previous_context,
+                "prompt_content": prompt.content if prompt else "",
+                "text_input": step_data.text_input or "",
+                "include_context": step_data.use_previous_context,
             }
 
         inputs = await database_sync_to_async(_get_message_inputs)()
         if context.turn is not None:
             # A chat-driven run: the person's message is the task, and the
             # role instructions are theirs to override per turn and per seat.
-            inputs['text_input'] = context.turn.user_message
-            inputs['prompt_content'] = context.turn.instructions_for(
-                node_id, inputs['prompt_content']
+            inputs["text_input"] = context.turn.user_message
+            inputs["prompt_content"] = context.turn.instructions_for(
+                node_id, inputs["prompt_content"]
             )
 
         return await StepMessagePreparer.prepare_message(
-            prompt_content=inputs['prompt_content'],
-            text_input=inputs['text_input'],
+            prompt_content=inputs["prompt_content"],
+            text_input=inputs["text_input"],
             previous_results=context.previous_results,
-            include_context=inputs['include_context'],
+            include_context=inputs["include_context"],
         )
 
     async def _call_llm(
@@ -187,25 +211,25 @@ class StepNodeHandler(BaseExecutionHandler):
         else:
             request = LLMQueryRequestBuilder.from_workflow_data(
                 message=message,
-                user=config['user'],
+                user=config["user"],
                 llm=llm,
-                file_ids=config['content_file_ids'] or None,
-                embedding_ids=config['embedding_file_ids'] or None,
-                tag_ids=config['tag_ids'] or None,
-                prompt_id=config['prompt_id'],
+                file_ids=config["content_file_ids"] or None,
+                embedding_ids=config["embedding_file_ids"] or None,
+                tag_ids=config["tag_ids"] or None,
+                prompt_id=config["prompt_id"],
                 temperature=step_data.temperature,
                 max_tokens=step_data.max_tokens,
                 max_context_snippets=step_data.max_context_snippets,
                 document_similarity_threshold=step_data.document_similarity_threshold,
                 workflow_run_step_obj=run_step,
                 structured_spec=None,
-                web_search_enabled=config['enable_web_search'],
+                web_search_enabled=config["enable_web_search"],
                 file_owner_id=None,
-                rag_mode=config['rag_mode'],
-                library_ids=config['library_ids'] or None,
-                web_fetch_enabled=config['enable_web_fetch'],
-                mcp_server_ids=config['mcp_server_ids'] or None,
-                artifacts_enabled=config['enable_artifacts'],
+                rag_mode=config["rag_mode"],
+                library_ids=config["library_ids"] or None,
+                web_fetch_enabled=config["enable_web_fetch"],
+                mcp_server_ids=config["mcp_server_ids"] or None,
+                artifacts_enabled=config["enable_artifacts"],
             )
 
         retrieval_scope = RetrievalScope(
@@ -221,12 +245,16 @@ class StepNodeHandler(BaseExecutionHandler):
         binding = WorkflowToolLoopBinding(
             run_step=run_step,
             node_id=node_id,
-            user=config['user'],
+            user=config["user"],
             emitter=emitter,
             send_callback=context.send_callback,
         )
         turn = context.turn
-        if turn is not None and turn.message_obj is not None and turn.is_chairman(node_id):
+        if (
+            turn is not None
+            and turn.message_obj is not None
+            and turn.is_chairman(node_id)
+        ):
             # The chairman writes the chat's answer, so its artifacts and the
             # snippets it retrieved belong to that message, not to the hidden
             # run step: the chat renders them like any single-model turn.
@@ -301,6 +329,7 @@ class StepNodeHandler(BaseExecutionHandler):
         run_step: WorkflowRunStep,
     ) -> None:
         """Emit step_completed event with citation and tool-call metadata."""
+
         def _serialize():
             snippets, web_sources = serialize_step_citations(run_step)
             tool_calls = serialize_step_tool_calls(run_step)
@@ -349,7 +378,9 @@ class StepNodeHandler(BaseExecutionHandler):
     ) -> None:
         """Update the run step to FAILED status after an error."""
         try:
-            run_step = await self._get_or_create_workflow_run_step(context.workflow_run, node)
+            run_step = await self._get_or_create_workflow_run_step(
+                context.workflow_run, node
+            )
             error_msg = f"{type(exception).__name__}: {exception}"
             await self._update_step_status(
                 run_step,
@@ -357,14 +388,19 @@ class StepNodeHandler(BaseExecutionHandler):
                 error=error_msg,
             )
         except Exception as update_error:
-            logger.error(f"Failed to update step {node.id} status on failure: {update_error}")
+            logger.error(
+                f"Failed to update step {node.id} status on failure: {update_error}"
+            )
 
     # ==================== Config Helpers ====================
 
     @staticmethod
     async def _check_spin_source_access(config, context) -> None:
         """Do not spend a workflow owner's personal SPIN key for another user."""
-        if context.turn is not None or context.workflow_run.user_id == config["user"].id:
+        if (
+            context.turn is not None
+            or context.workflow_run.user_id == config["user"].id
+        ):
             return
         selected_ids = await collect_embedding_file_ids(
             config["embedding_file_ids"], config["tag_ids"], None, config["user"].id
@@ -372,7 +408,9 @@ class StepNodeHandler(BaseExecutionHandler):
         has_personal_spin = await database_sync_to_async(
             lambda: File.active_objects.filter(
                 user_id=config["user"].id, pk__in=selected_ids
-            ).exclude(embedding_model=GRANITE).exists()
+            )
+            .exclude(embedding_model=GRANITE)
+            .exists()
         )()
         if has_personal_spin:
             raise ValueError(
@@ -386,25 +424,42 @@ class StepNodeHandler(BaseExecutionHandler):
         context: NodeExecutionContext,
     ) -> Dict[str, Any]:
         """Batch DB queries for step execution configuration."""
+
         def _get_config():
             workflow = context.workflow_run.workflow
             config = {
-                'user': workflow.user,
-                'content_file_ids': list(step_data.content_files.values_list('id', flat=True)),
-                'embedding_file_ids': list(step_data.embedding_files.values_list('id', flat=True)),
-                'tag_ids': list(step_data.tags.values_list('id', flat=True)),
-                'library_ids': list(step_data.libraries.values_list('id', flat=True)),
-                'mcp_server_ids': list(step_data.mcp_servers.values_list('id', flat=True)),
-                'prompt_id': step_data.prompt.id if step_data.prompt else None,
-                'enable_web_search': step_data.enable_web_search,
-                'enable_web_fetch': step_data.enable_web_fetch,
-                'enable_artifacts': step_data.enable_artifacts,
-                'rag_mode': step_data.rag_mode,
+                "user": workflow.user,
+                "content_file_ids": list(
+                    step_data.content_files.values_list("id", flat=True)
+                ),
+                "embedding_file_ids": list(
+                    step_data.embedding_files.values_list("id", flat=True)
+                ),
+                "tag_ids": list(step_data.tags.values_list("id", flat=True)),
+                "library_ids": list(step_data.libraries.values_list("id", flat=True)),
+                "mcp_server_ids": list(
+                    step_data.mcp_servers.values_list("id", flat=True)
+                ),
+                "prompt_id": step_data.prompt.id if step_data.prompt else None,
+                "enable_web_search": step_data.enable_web_search,
+                "enable_web_fetch": step_data.enable_web_fetch,
+                "enable_artifacts": step_data.enable_artifacts,
+                "rag_mode": step_data.rag_mode,
             }
             if context.batch_file_id and context.is_start_connected:
-                content_file_ids = config['content_file_ids']
+                content_file_ids = config["content_file_ids"]
                 if context.batch_file_id not in content_file_ids:
-                    config['content_file_ids'] = [context.batch_file_id] + content_file_ids
+                    config["content_file_ids"] = [
+                        context.batch_file_id
+                    ] + content_file_ids
+            if not is_flag_enabled_for_user(workflow.user, ENABLE_RAG):
+                for key in (
+                    "content_file_ids",
+                    "embedding_file_ids",
+                    "tag_ids",
+                    "library_ids",
+                ):
+                    config[key] = []
             return config
 
         return await database_sync_to_async(_get_config)()
@@ -415,7 +470,9 @@ class StepNodeHandler(BaseExecutionHandler):
         if llm:
             return llm
 
-        logger.warning(f"No LLM configured for step, falling back to {LLMDefaults.DEFAULT_PROVIDER}")
+        logger.warning(
+            f"No LLM configured for step, falling back to {LLMDefaults.DEFAULT_PROVIDER}"
+        )
         default_llm = await database_sync_to_async(
             lambda: LLM.objects.filter(provider=LLMDefaults.DEFAULT_PROVIDER).first()
         )()

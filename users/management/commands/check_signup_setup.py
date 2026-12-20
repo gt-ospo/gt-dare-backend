@@ -49,9 +49,9 @@ class Command(BaseCommand):
             )
         if smtp and settings.EMAIL_USE_TLS and settings.EMAIL_USE_SSL:
             errors.append("Select STARTTLS or implicit TLS, not both.")
-        if resend and not settings.EMAIL_HOST_PASSWORD:
+        if resend and not settings.RESEND_API_KEY:
             errors.append(
-                "Configure the Resend API key privately in EMAIL_HOST_PASSWORD."
+                "Configure RESEND_API_KEY or its EMAIL_HOST_PASSWORD fallback privately."
             )
         try:
             validate_email(parseaddr(settings.DEFAULT_FROM_EMAIL or "")[1])
@@ -108,9 +108,7 @@ class Command(BaseCommand):
                 self.stdout.write(
                     "HTTP admin origin explicitly allowlisted. Retain the required VPN/firewall restrictions; this mode does not add TLS."
                 )
-            elif not (
-                settings.SESSION_COOKIE_SECURE and settings.CSRF_COOKIE_SECURE
-            ):
+            elif not (settings.SESSION_COOKIE_SECURE and settings.CSRF_COOKIE_SECURE):
                 errors.append(
                     "Enable secure session/CSRF cookies for the production HTTPS deployment."
                 )

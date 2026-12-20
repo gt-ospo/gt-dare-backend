@@ -10,11 +10,26 @@ from django.core.files.base import ContentFile
 from django.db import transaction
 from django_rq import enqueue
 
-from core.storage.constants import StorageBackendChoice
 from core.services.document_embedding_profiles import (
-    GRANITE, validate_new_document_embedding,
+    GRANITE,
+    validate_new_document_embedding,
 )
-from files.constants import ALLOWED_FILES, DocumentProcessingMode, FileStatus
+from core.services.image_formats import (
+    PDF_MIME_TYPE,
+    UnreadableImage,
+    is_tiff,
+    tiff_to_pdf,
+    to_provider_image,
+)
+from core.storage.constants import StorageBackendChoice
+from files.constants import (
+    ALLOWED_EXTENSIONS,
+    ALLOWED_MIME_SUBTYPES,
+    MAX_UPLOAD_SIZE,
+    MAX_UPLOAD_SIZE_MB,
+    DocumentProcessingMode,
+    FileStatus,
+)
 from files.models import File, Folder, Tag
 from files.tasks import process_file_embeddings
 
@@ -82,6 +97,19 @@ class FileUploadService:
 
         return False, "document"
 
+    @classmethod
+    def is_media_batch(cls, uploads: list, names: list[str]) -> bool:
+        """TIFF files are stored and indexed as PDF documents."""
+        return (
+            bool(uploads)
+            and len(uploads) == len(names)
+            and all(
+                not is_tiff(name, upload.content_type)
+                and cls.detect_media_type(upload.content_type)[0]
+                for name, upload in zip(names, uploads)
+            )
+        )
+
     @staticmethod
     def validate_file(uploaded_file, file_name: str) -> tuple[bool, Optional[str]]:
         """
@@ -94,42 +122,41 @@ class FileUploadService:
         Returns:
             tuple: (is_valid, error_message)
         """
-        if uploaded_file.size == 0:
-            return False, "Empty file not allowed"
-
-        file_type = uploaded_file.content_type
-        if not FileUploadService.is_allowed_type(file_name, file_type):
-            return False, f"File type {file_type} not allowed"
-
-        return True, None
-
-    @staticmethod
-    def is_allowed_type(file_name: str, content_type: str | None) -> bool:
-        """Accept a file by its extension or by the MIME type the client sent.
-
-        Browsers disagree on MIME types for the same extension (.md arrives as
-        text/markdown, text/x-markdown, or application/octet-stream), so the
-        extension is the reliable signal and the MIME check is the fallback.
-        """
-        extension = Path(file_name).suffix.lstrip(".").lower()
-        if extension in ALLOWED_FILES:
-            return True
-        return not content_type or content_type.split("/")[-1] in ALLOWED_FILES
+        return FileUploadService.validate_file_metadata(
+            size=uploaded_file.size,
+            file_name=file_name,
+            content_type=uploaded_file.content_type,
+        )
 
     @staticmethod
     def validate_file_metadata(
-        *,
-        size: int | None,
-        content_type: str | None,
+        *, size: int | None, file_name: str, content_type: str | None
     ) -> tuple[bool, Optional[str]]:
-        """Validate file metadata when no uploaded file object exists."""
-        if not size or size == 0:
+        """Validate a file by its size, name and MIME type."""
+        if not size:
             return False, "Empty file not allowed"
-
-        if not FileUploadService.is_allowed_type("", content_type):
-            return False, f"File type {content_type} not allowed"
-
+        if size > MAX_UPLOAD_SIZE:
+            return False, f"File is larger than {MAX_UPLOAD_SIZE_MB} MB"
+        extension = Path(file_name).suffix.lstrip(".").lower()
+        if not FileUploadService.is_allowed_type(extension, content_type):
+            kind = f".{extension}" if extension else content_type or "Unknown"
+            return False, f"{kind} files are not supported"
         return True, None
+
+    @staticmethod
+    def is_allowed_type(extension: str, content_type: str | None) -> bool:
+        """Judge a file by its extension, or by its MIME type when it has none.
+
+        Browsers disagree on MIME types for the same extension (.md arrives as
+        text/markdown, text/x-markdown, or application/octet-stream), so an
+        extension always decides, and an unsupported one is never let in by
+        its MIME type.
+        """
+        if extension:
+            return extension in ALLOWED_EXTENSIONS
+        return (
+            bool(content_type) and content_type.split("/")[-1] in ALLOWED_MIME_SUBTYPES
+        )
 
     @staticmethod
     def create_file_record(
@@ -143,13 +170,15 @@ class FileUploadService:
         is_media: bool,
         media_type: str | None,
         error_message: str | None = None,
+        index: bool = True,
     ) -> File:
         """Create a File row from computed metadata/status flags."""
-        file_status = (
-            FileStatus.FAILED
-            if not is_valid
-            else (FileStatus.PROCESSED if is_media else FileStatus.PROCESSING)
-        )
+        if not is_valid:
+            file_status = FileStatus.FAILED
+        elif is_media:
+            file_status = FileStatus.PROCESSED
+        else:
+            file_status = FileStatus.PROCESSING if index else FileStatus.STORED
         return File.active_objects.create(
             user=user,
             name=name,
@@ -175,6 +204,7 @@ class FileUploadService:
         processing_mode: str = DocumentProcessingMode.ADVANCED,
         embedding_model: str = GRANITE,
         embedding_connection_id=None,
+        index: bool = True,
     ) -> File:
         """
         Create a file instance in the database.
@@ -192,10 +222,17 @@ class FileUploadService:
             uploaded_file, file_name
         )
 
+        content_type = uploaded_file.content_type
+        if is_valid and is_tiff(file_name, content_type):
+            uploaded_file, file_name, error_message = FileUploadService._tiff_as_pdf(
+                uploaded_file, file_name
+            )
+            is_valid = error_message is None
+            content_type = PDF_MIME_TYPE
+
         # Detect if this is a media file (image/video)
-        is_media, media_type = FileUploadService.detect_media_type(
-            uploaded_file.content_type
-        )
+        is_media, media_type = FileUploadService.detect_media_type(content_type)
+
         if not is_media:
             validate_new_document_embedding(embedding_model, embedding_connection_id)
         # Get storage backend based on user preference
@@ -206,12 +243,13 @@ class FileUploadService:
             user=user,
             name=file_name,
             size=uploaded_file.size,
-            file_type=uploaded_file.content_type,
+            file_type=content_type,
             storage_backend=storage_backend,
             is_valid=is_valid,
             is_media=is_media,
             media_type=media_type,
             error_message=error_message,
+            index=index,
         )
 
         file_instance.processing_mode = processing_mode
@@ -226,7 +264,7 @@ class FileUploadService:
             file_instance.tags.add(*tags)
 
         # Only queue background processing job for non-media files (documents)
-        if is_valid and not is_media:
+        if is_valid and not is_media and index:
             # Uploads are batched in one transaction; a job enqueued before it
             # commits can run against a row the worker cannot see yet.
             transaction.on_commit(
@@ -240,6 +278,17 @@ class FileUploadService:
             )
 
         return file_instance
+
+    @staticmethod
+    def _tiff_as_pdf(uploaded_file, file_name: str):
+        """A TIFF upload as a PDF document: (file, name, error or None)."""
+        pdf_name = f"{Path(file_name).stem}.pdf"
+        try:
+            pdf = tiff_to_pdf(uploaded_file.read())
+        except UnreadableImage:
+            logger.warning(f"Unreadable TIFF upload '{file_name}'")
+            return uploaded_file, file_name, "This TIFF image could not be read."
+        return ContentFile(pdf, name=pdf_name), pdf_name, None
 
     @staticmethod
     def enqueue_processing(
@@ -285,6 +334,8 @@ class FileUploadService:
         processing_mode: str = DocumentProcessingMode.ADVANCED,
         embedding_model: str = GRANITE,
         embedding_connection_id=None,
+        index: bool = True,
+        folder: Folder | None = None,
     ) -> List[File]:
         """
         Upload multiple files and create file instances.
@@ -294,6 +345,7 @@ class FileUploadService:
             file_names: List of file names
             user: User instance
             tag_ids: List of tag IDs to associate with files
+            folder: The user's folder to add the files to, in the same transaction
 
         Returns:
             List of File instances
@@ -301,7 +353,7 @@ class FileUploadService:
         if len(uploaded_files) != len(file_names):
             raise ValueError("Number of files and names do not match")
         # Check the entire batch before writing any bytes to external storage.
-        if any(not FileUploadService.detect_media_type(f.content_type)[0] for f in uploaded_files):
+        if not FileUploadService.is_media_batch(uploaded_files, file_names):
             validate_new_document_embedding(embedding_model, embedding_connection_id)
 
         file_instances = []
@@ -320,11 +372,14 @@ class FileUploadService:
                         processing_mode=processing_mode,
                         embedding_model=embedding_model,
                         embedding_connection_id=embedding_connection_id,
+                        index=index,
                     )
                     file_instances.append(file_instance)
                 except Exception as e:
                     logger.error(f"Failed to upload file {file_name}: {str(e)}")
                     raise
+            if folder is not None:
+                folder.files.add(*file_instances)
 
         return file_instances
 
@@ -354,10 +409,7 @@ class FileUploadService:
             tuple: (Folder instance, List of File instances)
         """
         with transaction.atomic():
-            # Create folder
             folder = Folder.objects.create(name=folder_name, user=user)
-
-            # Upload files
             file_instances = FileUploadService.upload_files(
                 uploaded_files,
                 file_names,
@@ -366,10 +418,8 @@ class FileUploadService:
                 chunk_size=chunk_size,
                 overlap_size=overlap_size,
                 processing_mode=processing_mode,
+                folder=folder,
             )
-
-            # Add files to folder
-            folder.files.add(*file_instances)
 
         return folder, file_instances
 
@@ -423,8 +473,13 @@ class FileUploadService:
                     if extracted_mime:
                         mime_type = extracted_mime
 
-            # Decode base64 to bytes
-            image_bytes = base64.b64decode(base64_data)
+            # Decode base64 to bytes; keep only formats browsers and models read.
+            image_bytes, converted_type = to_provider_image(
+                base64.b64decode(base64_data), mime_type
+            )
+            if filename and converted_type != mime_type:
+                filename = f"{Path(filename).stem}.png"
+            mime_type = converted_type
 
             # Generate a unique filename if needed
             if not filename:

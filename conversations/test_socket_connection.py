@@ -18,12 +18,7 @@ from conversations.namespaces.workflow import WorkflowNamespace
 
 @override_settings(
     SECRET_KEY="synthetic-legacy-key-only-for-this-test",
-    SIMPLE_JWT={
-        "SIGNING_KEY": "synthetic-shared-key-only-for-this-test",
-        "USER_ID_FIELD": "email",
-        "USER_ID_CLAIM": "email",
-        "LEEWAY": 10,
-    },
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
 )
 class OrdinarySocketConnectionTests(TransactionTestCase):
     """No real network, remote user, group/approval policy or account transitions."""
@@ -83,16 +78,24 @@ class OrdinarySocketConnectionTests(TransactionTestCase):
         self.assertEqual(login.status_code, 200)
         tokens = login.json()
         self.assertTrue(tokens.get("access"))
-        self.assertTrue(tokens.get("refresh"))
+        cookie = settings.REST_AUTH["JWT_AUTH_REFRESH_COOKIE"]
+        self.assertTrue(login.cookies[cookie]["httponly"])
+        self.assertFalse(tokens.get("refresh"))
         refreshed = self.client.post(
             "/users/api/dj-rest-auth/token/refresh/",
-            data={"refresh": tokens["refresh"]},
+            data={},
             content_type="application/json",
         )
         self.assertEqual(refreshed.status_code, 200)
+        self.assertNotEqual(
+            login.cookies[cookie].value, refreshed.cookies[cookie].value
+        )
         for token in (tokens["access"], refreshed.json()["access"]):
             claims = jwt.decode(
-                token, settings.SIMPLE_JWT["SIGNING_KEY"], algorithms=["HS256"]
+                token,
+                settings.SIMPLE_JWT["SIGNING_KEY"],
+                algorithms=["HS256"],
+                audience="dare",
             )
             self.assertEqual(claims["email"], self.user.email)
             for namespace, module in (

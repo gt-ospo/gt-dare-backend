@@ -18,7 +18,10 @@ from users.access_request_constants import (
 class AccessRequestPolicy(models.Model):
     id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
     enabled = models.BooleanField(
-        default=False, help_text=_("Allow visitors to request access.")
+        default=False,
+        help_text=_(
+            "Enable access requests and administrator approval for code-free DARE signup."
+        ),
     )
     email_approval_enabled = models.BooleanField(
         default=False,
@@ -97,7 +100,9 @@ class AccessRequest(models.Model):
         blank=True,
         on_delete=models.SET_NULL,
         related_name="signup_request",
-        help_text=_("Applicant account; access requires approval and email verification."),
+        help_text=_(
+            "Applicant account; access requires approval and email verification."
+        ),
     )
     activated_at = models.DateTimeField(
         null=True,
@@ -168,7 +173,9 @@ class AccessRequest(models.Model):
                         code_group__isnull=True,
                     )
                     | (
-                        models.Q(status=RequestState.APPROVED, reviewed_at__isnull=False)
+                        models.Q(
+                            status=RequestState.APPROVED, reviewed_at__isnull=False
+                        )
                         & (
                             models.Q(code_group__isnull=False)
                             | models.Q(access_managed_in_users=True)
@@ -236,7 +243,9 @@ class AccessRequestDelivery(models.Model):
     kind = models.CharField(
         max_length=10,
         choices=DeliveryKind.choices,
-        help_text=_("Review, invitation, approval, account-ready, or decline notification."),
+        help_text=_(
+            "Review, invitation, approval, account-ready, or decline notification."
+        ),
     )
     decision_version = models.PositiveIntegerField(
         default=0,

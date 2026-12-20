@@ -2,8 +2,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
-from django_rq.workers import get_worker_class
 from django_rq import get_queue
+from django_rq.workers import get_worker_class
 from rq import Worker
 
 from core.workers import InspectableWorker
@@ -36,7 +36,11 @@ class WorkerConnectionTests(SimpleTestCase):
                 "core.workers.reconcile_interrupted_ingestions",
                 return_value=SimpleNamespace(interrupted=[], retained=[]),
                 side_effect=error,
-            ), patch("core.workers.IngestionReconciliationScheduler"), patch(
+            ), patch(
+                "core.workers.IngestionReconciliationScheduler"
+            ), patch(
+                "core.workers.ExpiredTokenFlushScheduler"
+            ) as flush, patch(
                 "core.workers.connections.close_all",
                 side_effect=lambda: events.append("close"),
             ), patch.object(
@@ -44,15 +48,40 @@ class WorkerConnectionTests(SimpleTestCase):
             ):
                 worker.work()
             self.assertEqual(events, ["close", "work"])
+            flush.return_value.start.assert_called_once_with()
+
+    def test_a_failed_token_flush_is_named_and_does_not_stop_the_worker(self):
+        worker = object.__new__(InspectableWorker)
+        with patch.object(worker, "queue_names", return_value=["default"]), patch(
+            "core.workers.reconcile_interrupted_ingestions",
+            return_value=SimpleNamespace(interrupted=[], retained=[]),
+        ), patch("core.workers.IngestionReconciliationScheduler"), patch(
+            "core.workers.ExpiredTokenFlushScheduler", side_effect=RuntimeError("redis")
+        ), patch(
+            "core.workers.connections.close_all"
+        ), patch.object(
+            Worker, "work"
+        ) as work, self.assertLogs(
+            "core.workers", "ERROR"
+        ) as logs:
+            worker.work()
+        work.assert_called_once_with()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("token flush failed", logs.output[0])
 
     def test_memory_only_worker_skips_document_startup(self):
         worker = object.__new__(InspectableWorker)
         events = []
-        with patch.object(worker, "queue_names", return_value=["memory"]), patch(
-            "core.workers.reconcile_interrupted_ingestions"
-        ) as sweep, patch("core.workers.IngestionReconciliationScheduler") as schedule, patch(
-            "core.workers.connections.close_all", side_effect=lambda: events.append("close")
-        ), patch.object(Worker, "work", side_effect=lambda *a, **k: events.append("work") or "done") as work:
+        with patch("core.workers.ExpiredTokenFlushScheduler"), patch.object(
+            worker, "queue_names", return_value=["memory"]
+        ), patch("core.workers.reconcile_interrupted_ingestions") as sweep, patch(
+            "core.workers.IngestionReconciliationScheduler"
+        ) as schedule, patch(
+            "core.workers.connections.close_all",
+            side_effect=lambda: events.append("close"),
+        ), patch.object(
+            Worker, "work", side_effect=lambda *a, **k: events.append("work") or "done"
+        ) as work:
             self.assertEqual(worker.work(burst=True), "done")
         sweep.assert_not_called()
         schedule.assert_not_called()
@@ -60,14 +89,26 @@ class WorkerConnectionTests(SimpleTestCase):
         self.assertEqual(events, ["close", "work"])
 
     def test_non_memory_only_workers_preserve_document_startup(self):
-        for queues in ([], ["default"], ["scheduler"], ["unknown"], ["default", "memory"]):
+        for queues in (
+            [],
+            ["default"],
+            ["scheduler"],
+            ["unknown"],
+            ["default", "memory"],
+        ):
             worker = object.__new__(InspectableWorker)
-            with self.subTest(queues=queues), patch.object(worker, "queue_names", return_value=queues), patch(
+            with self.subTest(queues=queues), patch(
+                "core.workers.ExpiredTokenFlushScheduler"
+            ), patch.object(worker, "queue_names", return_value=queues), patch(
                 "core.workers.reconcile_interrupted_ingestions",
                 return_value=SimpleNamespace(interrupted=[], retained=[]),
-            ) as sweep, patch("core.workers.IngestionReconciliationScheduler") as schedule, patch(
+            ) as sweep, patch(
+                "core.workers.IngestionReconciliationScheduler"
+            ) as schedule, patch(
                 "core.workers.connections.close_all"
-            ), patch.object(Worker, "work", return_value=True):
+            ), patch.object(
+                Worker, "work", return_value=True
+            ):
                 self.assertTrue(worker.work())
             sweep.assert_called_once_with()
             schedule.return_value.start.assert_called_once_with()
@@ -75,9 +116,13 @@ class WorkerConnectionTests(SimpleTestCase):
     def test_real_rq_queue_object_is_identified_as_memory_only(self):
         worker = InspectableWorker([get_queue("memory")])
         self.assertEqual(worker.queue_names(), ["memory"])
-        with patch("core.workers.reconcile_interrupted_ingestions") as sweep, patch(
+        with patch("core.workers.ExpiredTokenFlushScheduler"), patch(
+            "core.workers.reconcile_interrupted_ingestions"
+        ) as sweep, patch(
             "core.workers.IngestionReconciliationScheduler"
-        ) as schedule, patch("core.workers.connections.close_all"), patch.object(
+        ) as schedule, patch(
+            "core.workers.connections.close_all"
+        ), patch.object(
             Worker, "work", return_value=True
         ):
             self.assertTrue(worker.work(burst=True))
