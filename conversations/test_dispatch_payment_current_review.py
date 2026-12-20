@@ -3,16 +3,18 @@
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+
 from asgiref.sync import async_to_sync
 from django.test import SimpleTestCase, TransactionTestCase
+
 from billing.constants import LITELLM_SPEND_LIMIT_REACHED
 from billing.exceptions import BotModelUnavailable, PaymentRequiredError
 from billing.models import GroupWallet
 from billing.test_spend_caps import activate, make_group_key, make_user, record_spend
 from conversations.constants import ErrorCode
 from conversations.services.message_coordinator import (
-    MessageCoordinator,
     BOT_OWNER_ALLOWANCE_USED,
+    MessageCoordinator,
 )
 from feature_flags.models import FeatureFlag
 from users.constants import AuthSourceChoice
@@ -100,7 +102,7 @@ class ActualSnapshotCap(TransactionTestCase):
         coordinator = MessageCoordinator.__new__(MessageCoordinator)
         coordinator.user = user
         coordinator.conversation = SimpleNamespace(
-            id=5, source=AuthSourceChoice.DARE, bot_id=None
+            id=5, source=AuthSourceChoice.DARE, bot_id=None, assessment_id=None
         )
         coordinator.send_error = AsyncMock()
         coordinator._ensemble_for_turn = AsyncMock(return_value=None)

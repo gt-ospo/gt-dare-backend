@@ -10,7 +10,7 @@ from api_keys.constants import BillingModeChoice
 from billing.constants import LiteLLMKeySourceChoice, TransactionSourceChoice
 from billing.models import LiteLLMKey, Transaction, Wallet
 from conversations.constants import SenderType
-from conversations.models import Conversation, LLM, Message
+from conversations.models import LLM, Conversation, Message
 from conversations.services.message_coordinator import MessageCoordinator
 from core.services.dtos import LLMDescriptor
 from core.services.sb_client import BotBillingConfig
@@ -210,6 +210,7 @@ class RegenerationModelBillingTests(TransactionTestCase):
                 self.previous.save(update_fields=["llm"])
                 conversation = SimpleNamespace(
                     id=self.conversation.pk,
+                    assessment_id=None,
                     source=self.conversation.source,
                     bot_id=bot_id,
                 )

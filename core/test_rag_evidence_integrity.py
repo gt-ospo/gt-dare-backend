@@ -273,6 +273,7 @@ class EvidencePreservationTests(SimpleTestCase):
             DocumentEnrichmentService._picture_decision(stamp, set()), "describe"
         )
 
+    @override_settings(SPIN_DOCUMENT_EMBEDDINGS_ENABLED=False)
     def test_document_retrieval_carries_requested_vectors(self):
         service = MagicMock()
         service.search_documents.return_value = [

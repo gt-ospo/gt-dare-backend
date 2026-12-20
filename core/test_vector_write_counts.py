@@ -1,15 +1,16 @@
 from unittest.mock import Mock
 
-from django.test import SimpleTestCase
+from django.test import TestCase
 
 from core.helpers.weaviate import WeaviateClient
 from core.services.document_processor import DocumentProcessor
 
 
-class VectorWriteCountTests(SimpleTestCase):
+class VectorWriteCountTests(TestCase):
     def test_success_returns_number_of_acknowledged_vectors(self):
-        processor = object.__new__(DocumentProcessor)
-        processor.vector_service = Mock()
+        processor = DocumentProcessor(
+            openai_client=Mock(), vector_service=Mock(), embedding_service=Mock()
+        )
         processor.vector_service.upsert_vectors.return_value = True
         vectors = [
             (f"file_7_chunk_{i}", [0.1] * 3072, {"chunk_index": i}) for i in range(101)

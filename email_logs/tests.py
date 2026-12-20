@@ -105,6 +105,17 @@ class EmailSettingsLoadTests(SimpleTestCase):
         )
         self.assertFalse(loaded["EMAIL_DELIVERY_CONFIGURED"])
 
+    def test_explicit_django_backend_takes_precedence_over_provider(self):
+        loaded = self.load_settings(
+            EMAIL_PROVIDER="resend",
+            EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
+            EMAIL_FROM="sender@example.edu",
+            EMAIL_HOST="smtp.example.edu",
+        )
+        self.assertEqual(loaded["EMAIL_BACKEND"], EMAIL_BACKENDS["smtp"])
+        self.assertEqual(loaded["EMAIL_PROVIDER"], "smtp")
+        self.assertTrue(loaded["EMAIL_DELIVERY_CONFIGURED"])
+
     def test_ssl_passthrough(self):
         loaded = self.load_settings(
             EMAIL_PROVIDER="smtp", EMAIL_HOST="smtp.example.edu", EMAIL_USE_SSL="true"
@@ -135,6 +146,14 @@ class EmailSettingsLoadTests(SimpleTestCase):
         self.assertFalse(loaded["EMAIL_DELIVERY_CONFIGURED"])
 
 
+@override_settings(
+    CACHES={
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "email-delivery-flag",
+        }
+    }
+)
 class EmailDeliveryFlagResponseTests(TestCase):
     def setUp(self):
         self.client = APIClient()
@@ -177,3 +196,8 @@ class EmailDeliveryFlagResponseTests(TestCase):
 
         self.assertIs(register.data["email_delivery_configured"], True)
         self.assertIs(resend.data["email_delivery_configured"], True)
+
+    @override_settings(EMAIL_DELIVERY_CONFIGURED=None)
+    def test_custom_backend_does_not_claim_delivery_status(self):
+        self.assertNotIn("email_delivery_configured", self.register().data)
+        self.assertNotIn("email_delivery_configured", self.resend().data)

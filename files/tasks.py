@@ -6,12 +6,12 @@ from django_rq import job
 from rq import Retry
 
 from config import env
+from core.services.document_embedding_profiles import GRANITE
 from core.services.document_ingestion_service import (
     DocumentIngestionCommand,
     DocumentIngestionService,
 )
 from core.services.document_processor import DocumentProcessor
-from core.services.document_embedding_profiles import GRANITE
 from core.services.vector_service import get_document_vector_service, get_vector_service
 from core.storage.constants import StorageBackendChoice
 from users.constants import VectorDBChoice
@@ -37,6 +37,22 @@ def refresh_file_embeddings(file_id, user_id, chunk_size=None, overlap_size=None
     """Keep the active index until a complete replacement is published."""
     if File.active_objects.filter(pk=file_id, user_id=user_id).exists():
         return process_file_embeddings(file_id, chunk_size, overlap_size)
+
+
+def reembeddable_files():
+    # A deployment model switch must never use a personal SPIN connection.
+    return File.active_objects.filter(
+        status=FileStatus.PROCESSED, is_media=False, embedding_model=GRANITE
+    )
+
+
+@job("default")
+def reembed_all_files():
+    """Rebuild documents that use the deployment's embedding model."""
+    for file in reembeddable_files().select_related("user").iterator():
+        refresh_file_embeddings.delay(
+            file.id, file.user_id, file.user.chunk_size, file.user.overlap_size
+        )
 
 
 @job("default", retry=Retry(max=3))

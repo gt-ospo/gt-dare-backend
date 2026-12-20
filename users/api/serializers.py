@@ -1,19 +1,14 @@
 import logging
-from decimal import Decimal
 
 from allauth.account.models import EmailAddress
 from dj_rest_auth.registration.serializers import RegisterSerializer
 from dj_rest_auth.serializers import LoginSerializer, UserDetailsSerializer
-from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
 
-from billing.constants import TransactionSourceChoice
-from billing.group_wallet import adopt_group_wallet
-from billing.models import Wallet
-from billing.services import WalletService
 from core.storage.constants import StorageBackendChoice
 from prompts.api.serializers import PromptSerializer
 from users.access_request_constants import RequestKind, RequestState
@@ -25,6 +20,7 @@ from users.services.access_request_service import (
     active_policy,
     request_registration_approval,
 )
+from users.services.onboarding_service import onboard_user
 from users.utils import detect_platform_from_request, get_platform_access_permission
 
 logger = logging.getLogger(__name__)
@@ -164,6 +160,7 @@ class CustomRegisterSerializer(RegisterSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        # Origin headers select a callback, never the registration policy.
         if not attrs.get("access_code"):
             try:
                 active_policy()
@@ -301,13 +298,11 @@ class CustomRegisterSerializer(RegisterSerializer):
         platform = detect_platform_from_request(request)
         user.auth_source = platform
 
-        user.access_code_group = code_group
-        user.platform_role = code_group.default_role if code_group else RoleChoice.USER
-        if not code_group:
+        review_required = code_group is None
+        if review_required:
             user.is_active = False
-
-        user.save()
-        if not code_group:
+        onboard_user(user, code_group)
+        if review_required:
             try:
                 request_registration_approval(user, full_name)
             except (AccessRequestsUnavailable, DjangoValidationError):
@@ -318,46 +313,6 @@ class CustomRegisterSerializer(RegisterSerializer):
                         )
                     }
                 )
-
-        # Members of a group that was issued a LiteLLM key route through it by
-        # default. Their own wallet and credit below are untouched — this sets
-        # the default provider, not a restriction.
-        adopt_group_wallet(user)
-
-        # Apply initial wallet credit with a single transaction
-        # - If access code has an initial_wallet_credit, grant exactly that amount
-        # - Otherwise grant the default $5.00
-        try:
-            # Ensure wallet exists with $0 from signal; create with $0 if missing
-            wallet = getattr(user, "wallet", None)
-            if wallet is None:
-                wallet = Wallet.objects.create(user=user, balance=Decimal("0.00"))
-
-            if (
-                code_group
-                and getattr(code_group, "initial_wallet_credit", None) is not None
-            ):
-                initial_amount = Decimal(code_group.initial_wallet_credit)
-                message = f"Initial credit via access code '{code_group.access_code}'"
-            else:
-                initial_amount = Decimal("5.00")
-                message = "Initial wallet credit"
-
-            # Credit exactly the intended amount (wallet starts at $0)
-            if initial_amount > Decimal("0.00"):
-                WalletService.add_topup(
-                    user,
-                    amount=initial_amount,
-                    message=message,
-                    source=TransactionSourceChoice.REGISTRATION,
-                    related_group=code_group,
-                )
-        except Exception:
-            # Do not block registration if crediting fails
-            logger.exception(
-                f"Failed to apply initial wallet credit for user {user.id}"
-            )
-            pass
         return user
 
 
@@ -368,6 +323,7 @@ class CustomLoginSerializer(LoginSerializer):
         if email:
             try:
                 user = User.objects.get(email__iexact=email)
+                attrs["email"] = user.email
 
                 # Check if user's access code has expired and deactivate if necessary
                 if (
@@ -378,7 +334,7 @@ class CustomLoginSerializer(LoginSerializer):
                     user.is_active = False
                     user.save(update_fields=["is_active"])
                     logger.warning(
-                        f"User {user.email} deactivated due to expired access code {user.access_code_group.access_code}"
+                        "User %s deactivated due to expired access code", user.pk
                     )
 
                 if not user.is_active:
@@ -442,5 +398,16 @@ class CustomLoginSerializer(LoginSerializer):
 
             except User.DoesNotExist:
                 pass
+            except User.MultipleObjectsReturned:
+                logger.error("Multiple accounts match the login email")
 
         return super().validate(attrs)
+
+
+class SsoConfigSerializer(serializers.Serializer):
+    enabled = serializers.BooleanField()
+    label = serializers.CharField()
+
+
+class SsoCodeSerializer(serializers.Serializer):
+    code = serializers.CharField()

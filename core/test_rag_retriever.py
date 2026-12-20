@@ -1,14 +1,14 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
 from core.services.llm_helpers.semantic_context_helpers import run_document_search
 from core.services.rag.dtos import RetrievalRequest
 from core.services.rag.retriever import DocumentRetriever
 
 
-class DocumentRetrieverResourceTests(SimpleTestCase):
+class DocumentRetrieverResourceTests(TestCase):
     def setUp(self):
         self.request = RetrievalRequest(
             query="trees",
@@ -85,11 +85,11 @@ class DocumentRetrieverResourceTests(SimpleTestCase):
             "Chapter 1 > Properties\nThe original paragraph.",
         )
 
-    @patch("core.services.rag.retriever.attach_structure", side_effect=lambda rows, _: rows)
+    @patch(
+        "core.services.rag.retriever.attach_structure", side_effect=lambda rows, _: rows
+    )
     @patch("core.services.vector_service.get_vector_service")
-    def test_supports_pinecone_metadata_contract(
-        self, get_service, _attach_structure
-    ):
+    def test_supports_pinecone_metadata_contract(self, get_service, _attach_structure):
         service = MagicMock()
         service.search_documents.return_value = [
             {

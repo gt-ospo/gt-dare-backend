@@ -8,6 +8,7 @@ from functools import partial
 from smtplib import SMTPException
 from urllib.parse import urljoin, urlsplit
 
+import django_rq
 from allauth.account.models import EmailAddress
 from django.conf import settings
 from django.core import signing
@@ -17,6 +18,7 @@ from django.db import DatabaseError, transaction
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext as _
+from redis.exceptions import RedisError
 
 from users.access_request_constants import (
     APPROVAL_SALT,
@@ -91,6 +93,20 @@ def validate_public_url(value, *, origin_only=False):
         )
 
 
+def enqueue_delivery(delivery_id):
+    try:
+        django_rq.get_queue("default").enqueue(
+            "users.tasks.deliver_access_request", delivery_id, job_timeout=60
+        )
+    except RedisError:
+        AccessRequestDelivery.objects.filter(pk=delivery_id).exclude(
+            state__in=[DeliveryState.SENT, DeliveryState.SENDING]
+        ).update(state=DeliveryState.FAILED, failure_reason="mail_queue_unavailable")
+        logger.warning("Access request delivery %s could not be queued", delivery_id)
+        return False
+    return True
+
+
 def active_policy():
     policy = AccessRequestPolicy.objects.filter(pk=1, enabled=True).first()
     if (
@@ -117,7 +133,7 @@ def queue_delivery(access_request, kind, recipient, reviewer=None):
         defaults={"reviewer": reviewer},
     )
     if created:
-        transaction.on_commit(partial(deliver, delivery.pk), robust=True)
+        transaction.on_commit(partial(enqueue_delivery, delivery.pk), robust=True)
     return delivery
 
 
@@ -188,6 +204,16 @@ def activate_registration(request_id):
     access_request.save(update_fields=["activated_at"])
     queue_delivery(access_request, DeliveryKind.ACTIVATION, user.email)
     return True
+
+
+def activate_verified_registration(user):
+    """Activate the user's approved signup, now that their email is verified."""
+    request_id = (
+        AccessRequest.objects.filter(registered_user=user)
+        .values_list("pk", flat=True)
+        .first()
+    )
+    return request_id is not None and activate_registration(request_id)
 
 
 def approval_token(access_request, reviewer):
@@ -595,9 +621,15 @@ def deliver(delivery_id):
     failure = ""
     try:
         policy = active_policy()
-        backend = settings.EMAIL_BACKEND
-        if backend.endswith(
-            ("LoggingConsoleEmailBackend", "console.EmailBackend", "dummy.EmailBackend")
+        if (
+            settings.EMAIL_DELIVERY_CONFIGURED is False
+            or settings.EMAIL_BACKEND.endswith(
+                (
+                    "LoggingConsoleEmailBackend",
+                    "console.EmailBackend",
+                    "dummy.EmailBackend",
+                )
+            )
         ):
             failure = "mail_backend_not_delivering"
         elif mail_for(delivery, policy).send() != 1:

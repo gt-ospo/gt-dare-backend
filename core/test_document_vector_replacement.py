@@ -1,14 +1,17 @@
 from unittest.mock import MagicMock
 
-from django.test import SimpleTestCase
+from django.test import TestCase
 
 from core.services.document_processor import DocumentProcessor
 
 
-class DocumentVectorReplacementTests(SimpleTestCase):
+class DocumentVectorReplacementTests(TestCase):
     def setUp(self):
-        self.processor = object.__new__(DocumentProcessor)
-        self.processor.vector_service = MagicMock()
+        self.processor = DocumentProcessor(
+            openai_client=MagicMock(),
+            vector_service=MagicMock(),
+            embedding_service=MagicMock(),
+        )
 
     def test_staging_vectors_never_deletes_the_active_index(self):
         calls = []

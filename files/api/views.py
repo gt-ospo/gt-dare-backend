@@ -9,6 +9,8 @@ from django.db import transaction
 from django.db.models import BooleanField, Count, Exists, OuterRef, Prefetch, Q, Value
 from django.db.models.functions import Lower
 from django.http import FileResponse, Http404, HttpResponse
+from django.shortcuts import get_object_or_404
+from django.utils.translation import gettext_lazy as _
 from django_rq import get_queue
 from djangorestframework_camel_case.parser import CamelCaseJSONParser
 from drf_spectacular.utils import extend_schema, inline_serializer
@@ -20,8 +22,8 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.permissions import IsOwner
 from billing.litellm_probe import probe_litellm_connection
+from common.permissions import IsOwner
 from conversations.models import Conversation
 from core.models import DareConfig
 from core.services.document_crop_service import (
@@ -29,12 +31,13 @@ from core.services.document_crop_service import (
     DocumentCropService,
     ElementNotFound,
 )
-from core.services.document_processor import DocumentProcessor
 from core.services.document_embedding_profiles import SPIN_PROFILES, is_spin_base_url
+from core.services.document_processor import DocumentProcessor
 from core.services.file_processor import FileProcessor
 from core.services.file_upload_service import FileUploadService
 from core.services.index_health import check_index_health
 from core.services.spin_lifecycle_lock import SpinLifecycleBusyError
+from core.services.token_counting import measure_file_per_provider
 from core.services.vision_model_service import (
     VisionModelNotOffered,
     list_vision_models,
@@ -42,8 +45,9 @@ from core.services.vision_model_service import (
     select_vision_model,
 )
 from core.storage.constants import StorageBackendChoice
+from feature_flags.permissions import IsOcrEnabled, IsRagEnabled
 
-from ..constants import ALLOWED_FILES, FileStatus
+from ..constants import FileStatus
 from ..models import DocumentChunk, File, FileShare, Folder, Tag
 from ..services.document_map_service import DocumentMapService
 from ..services.document_ocr_approval_service import (
@@ -61,6 +65,13 @@ from ..services.document_reprocessing_service import (
     ReprocessingQueueError,
     ReprocessingUnavailable,
 )
+from ..services.file_copy_service import copy_file_to_user, read_file_bytes
+from ..services.library_service import (
+    LibraryItemNotFound,
+    add_tags_to_files,
+    remove_tags_from_files,
+    search_file_contents,
+)
 from ..services.spin_embedding_connections import personal_spin_connections
 from ..services.spin_index_deletion import SpinIndexDeletionError
 from ..services.trash_service import (
@@ -69,27 +80,21 @@ from ..services.trash_service import (
     purge_files,
     restore_files,
 )
-from ..services.library_service import (
-    LibraryItemNotFound,
-    add_tags_to_files,
-    remove_tags_from_files,
-    search_file_contents,
-)
 from .serializers import (
-    DeletedFileSerializer,
-    FileIdsSerializer,
     BulkTagSerializer,
     ContentMatchSerializer,
     ContentSearchQuerySerializer,
+    DeletedFileSerializer,
     DocumentOcrApprovalSerializer,
+    FileIdsSerializer,
     FileProcessingJourneySerializer,
     FileReprocessingSerializer,
     FileSerializer,
     FileShareSerializer,
     FileStructureSerializer,
     FileTagsSerializer,
-    FileUploadOptionsSerializer,
     FileUploadEmbeddingPolicySerializer,
+    FileUploadOptionsSerializer,
     FolderSerializer,
     TagSerializer,
     VisionModelCandidateSerializer,
@@ -110,7 +115,7 @@ User = get_user_model()
 
 # Statuses whose stored bytes are complete, so the original can be served.
 # Embedding success is a separate question from whether the file is readable.
-VIEWABLE_FILE_STATUSES = (FileStatus.PROCESSED, FileStatus.NEEDS_OCR)
+VIEWABLE_FILE_STATUSES = (FileStatus.PROCESSED, FileStatus.NEEDS_OCR, FileStatus.STORED)
 
 
 class FileViewSet(viewsets.ModelViewSet):
@@ -118,11 +123,25 @@ class FileViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsOwner]
     parser_classes = (MultiPartParser, FormParser, JSONParser)
 
+    # Actions that start document processing. Reading, serving and deleting
+    # stay open so existing files (chat images included) remain reachable.
+    PROCESSING_ACTIONS = ("create", "reprocess", "import_file", "approve_ocr")
+
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.action in self.PROCESSING_ACTIONS:
+            permissions.append(IsRagEnabled())
+        if self.action == "approve_ocr":
+            permissions.append(IsOcrEnabled())
+        return permissions
+
     def destroy(self, request, *args, **kwargs):
         try:
             return super().destroy(request, *args, **kwargs)
         except SpinIndexDeletionError as error:
-            return Response({"detail": str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            return Response(
+                {"detail": str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
 
     @action(detail=False, methods=["get"], url_path="embedding-models")
     def embedding_models(self, request):
@@ -174,11 +193,19 @@ class FileViewSet(viewsets.ModelViewSet):
             data=request.data,
             context={
                 "request": request,
-                "media_only": all(FileUploadService.detect_media_type(f.content_type)[0] for f in uploaded_files),
+                "media_only": FileUploadService.is_media_batch(
+                    uploaded_files, file_names
+                ),
                 "legacy_media_validation": True,
             },
         )
         options.is_valid(raise_exception=True)
+        folder_id = options.validated_data.get("folder_id")
+        folder = (
+            get_object_or_404(Folder, pk=folder_id, user=request.user)
+            if folder_id is not None
+            else None
+        )
         tags_data = request.data.get("tags", "[]")
         tag_ids = FileUploadService.parse_tags(tags_data)
         chunk_size = request.data.get("chunk_size")
@@ -197,16 +224,20 @@ class FileViewSet(viewsets.ModelViewSet):
                 embedding_connection_id=options.validated_data.get(
                     "embedding_connection_id"
                 ),
+                folder=folder,
             )
             serializer = self.get_serializer(file_instances, many=True)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         except SpinLifecycleBusyError as e:
-            return Response({"error": str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            return Response(
+                {"error": str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
         except ValueError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
+            logger.error("File upload failed (%s)", type(e).__name__)
             return Response(
-                {"error": f"Error uploading files: {str(e)}"},
+                {"error": _("Could not upload the files. Please try again.")},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -334,6 +365,28 @@ class FileViewSet(viewsets.ModelViewSet):
                 {"error": "Internal server error"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+    @action(detail=True, methods=["get"], url_path="tokens")
+    def tokens(self, request, pk=None):
+        """Tokens of this file on each provider, by that provider's tokenizer."""
+        file = self.get_object()
+        # Its text is being rewritten; a count now would outlive the new text.
+        if file.status == FileStatus.PROCESSING:
+            return Response(
+                {"detail": "This file is still processing."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(
+            [
+                {
+                    "provider": llm.provider,
+                    "model": llm.name,
+                    "tokens": size.estimated_tokens,
+                    "estimated": size.estimated,
+                }
+                for llm, size in measure_file_per_provider(file.pk)
+            ]
+        )
 
     @action(detail=False, methods=["post"], url_path="move")
     def move_files_to_folder(self, request):
@@ -509,8 +562,15 @@ class FileViewSet(viewsets.ModelViewSet):
                 spin_cleanup_failed = True
                 failed_files.append({"id": file.id, "error": str(e)})
             except Exception as e:
-                logger.error(f"Error deleting file ID {file.id}: {str(e)}")
-                failed_files.append({"id": file.id, "error": str(e)})
+                logger.error(
+                    "Deletion failed for file %s (%s)", file.id, type(e).__name__
+                )
+                failed_files.append(
+                    {
+                        "id": file.id,
+                        "error": _("Could not delete this file. Please try again."),
+                    }
+                )
 
         response_data = {
             "status": "Bulk delete completed",
@@ -528,7 +588,11 @@ class FileViewSet(viewsets.ModelViewSet):
             )
         return Response(
             response_data,
-            status=(status.HTTP_503_SERVICE_UNAVAILABLE if spin_cleanup_failed else status.HTTP_200_OK),
+            status=(
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if spin_cleanup_failed
+                else status.HTTP_200_OK
+            ),
         )
 
     @action(
@@ -670,7 +734,10 @@ class FileViewSet(viewsets.ModelViewSet):
     def _share_with_user(self, request, pk):
         file_obj = self.get_object()
 
-        if file_obj.storage_backend == StorageBackendChoice.SYFTBOX and not settings.SYFTBOX_INSTALLED:
+        if (
+            file_obj.storage_backend == StorageBackendChoice.SYFTBOX
+            and not settings.SYFTBOX_INSTALLED
+        ):
             return Response(
                 {"error": "SyftBox storage is currently unavailable."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -735,7 +802,10 @@ class FileViewSet(viewsets.ModelViewSet):
     def _unshare_from_user(self, request, pk):
         file_obj = self.get_object()
 
-        if file_obj.storage_backend == StorageBackendChoice.SYFTBOX and not settings.SYFTBOX_INSTALLED:
+        if (
+            file_obj.storage_backend == StorageBackendChoice.SYFTBOX
+            and not settings.SYFTBOX_INSTALLED
+        ):
             return Response(
                 {"error": "SyftBox storage is currently unavailable."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -801,7 +871,10 @@ class FileViewSet(viewsets.ModelViewSet):
         """
         file_obj = self.get_object()
 
-        if file_obj.storage_backend == StorageBackendChoice.SYFTBOX and not settings.SYFTBOX_INSTALLED:
+        if (
+            file_obj.storage_backend == StorageBackendChoice.SYFTBOX
+            and not settings.SYFTBOX_INSTALLED
+        ):
             return Response(
                 {"error": "SyftBox storage is currently unavailable."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -915,7 +988,9 @@ class FileViewSet(viewsets.ModelViewSet):
     )
     def reprocess(self, request, pk=None):
         file = self.get_object()
-        serializer = FileReprocessingSerializer(data=request.data, context={"request": request})
+        serializer = FileReprocessingSerializer(
+            data=request.data, context={"request": request}
+        )
         serializer.is_valid(raise_exception=True)
         try:
             file = DocumentReprocessingService().start(
@@ -1122,10 +1197,6 @@ class FileViewSet(viewsets.ModelViewSet):
         source_file set to the original for lineage tracking.
         Re-enqueues embedding processing for the copy.
         """
-        from django.core.files.base import ContentFile
-
-        from files.tasks import process_file_embeddings
-
         if request.user.storage_backend != StorageBackendChoice.SYFTBOX:
             return Response(
                 {"error": "Only users with SyftBox storage can import shared files."},
@@ -1181,9 +1252,7 @@ class FileViewSet(viewsets.ModelViewSet):
                 )
                 file_bytes = SyftBoxFileService().download(access_token, syftbox_key)
             else:
-                original.file.open("rb")
-                file_bytes = original.file.read()
-                original.file.close()
+                file_bytes = read_file_bytes(original)
         except Exception as e:
             logger.error(f"Failed to read source file {original.id}: {e}")
             return Response(
@@ -1191,24 +1260,8 @@ class FileViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        original_filename = os.path.basename(original.file.name)
-
-        new_file = File(
-            user=request.user,
-            name=original.name,
-            file_type=original.file_type,
-            storage_backend=StorageBackendChoice.SYFTBOX,
-            source_file=original,
-            processing_mode=original.processing_mode,
-            is_media=original.is_media,
-            media_type=original.media_type,
-            status=FileStatus.PROCESSING,
-        )
-
         try:
-            new_file.file.save(original_filename, ContentFile(file_bytes), save=False)
-            new_file.size = len(file_bytes)
-            new_file.save()
+            new_file = copy_file_to_user(original, request.user, file_bytes)
         except Exception as e:
             logger.error(
                 f"Failed to save imported file for user {request.user.id}: {e}"
@@ -1217,14 +1270,6 @@ class FileViewSet(viewsets.ModelViewSet):
                 {"error": "Failed to save file to your storage."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-
-        if new_file.is_media:
-            new_file.status = FileStatus.PROCESSED
-            new_file.save(update_fields=["status"])
-        else:
-            job = enqueue(process_file_embeddings, new_file.id)
-            new_file.job_id = job.id
-            new_file.save(update_fields=["job_id"])
 
         new_file.is_shared_by_me = False
         new_file.is_shared_publicly = False
@@ -1290,10 +1335,8 @@ class FileViewAPIView(APIView):
                 if not file_obj:
                     raise File.DoesNotExist()
 
-            # Ensure the stored bytes are complete. NEEDS_OCR counts: a scanned
-            # PDF is a perfectly good document to look at, it just has no text
-            # to embed, and refusing to display it hides the very pages the
-            # user needs to see.
+            # Scans waiting for OCR and unindexed chat attachments have
+            # complete originals even though they have no search index.
             if file_obj.status not in VIEWABLE_FILE_STATUSES:
                 return Response(
                     {"error": "File is not ready for viewing"},
@@ -1302,7 +1345,7 @@ class FileViewAPIView(APIView):
 
             file_name = file_obj.file.name
 
-            content_type, _ = mimetypes.guess_type(file_name)
+            content_type, _encoding = mimetypes.guess_type(file_name)
             if not content_type:
                 ext = os.path.splitext(file_name)[1].lower()
                 if ext == ".pdf":
@@ -1349,9 +1392,9 @@ class FileViewAPIView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
         except Exception as e:
-            logger.error(f"Error in FileViewAPIView: {str(e)}")
+            logger.error("File view failed for file %s (%s)", file_id, type(e).__name__)
             return Response(
-                {"error": f"Error accessing file: {str(e)}"},
+                {"error": _("Could not open the file. Please try again.")},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -1403,6 +1446,12 @@ class FolderViewSet(viewsets.ModelViewSet):
             .order_by(Lower("name"))
         )
 
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.action == "create":
+            permissions.append(IsRagEnabled())
+        return permissions
+
     def create(self, request):
         """
         Create a folder and optionally upload files to it.
@@ -1443,9 +1492,11 @@ class FolderViewSet(viewsets.ModelViewSet):
 
         options = FileUploadEmbeddingPolicySerializer(
             data=request.data,
-            context={"media_only": bool(uploaded_files) and all(
-                FileUploadService.detect_media_type(f.content_type)[0] for f in uploaded_files
-            )},
+            context={
+                "media_only": FileUploadService.is_media_batch(
+                    uploaded_files, file_names
+                )
+            },
         )
         options.is_valid(raise_exception=True)
 
@@ -1463,8 +1514,13 @@ class FolderViewSet(viewsets.ModelViewSet):
         except ValueError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
+            logger.error("Folder upload failed (%s)", type(e).__name__)
             return Response(
-                {"error": f"Error creating folder with files: {str(e)}"},
+                {
+                    "error": _(
+                        "Could not create the folder and upload the files. Please try again."
+                    )
+                },
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -1557,18 +1613,20 @@ class InternalFileUploadView(APIView):
                 {"error": "No files uploaded"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        options = FileUploadEmbeddingPolicySerializer(
-            data=request.data,
-            context={"media_only": bool(uploaded_files) and all(
-                FileUploadService.detect_media_type(f.content_type)[0] for f in uploaded_files
-            )},
-        )
-        options.is_valid(raise_exception=True)
-
         # Get optional parameters
         file_names = (
             request.data.getlist("names") if hasattr(request.data, "getlist") else []
         )
+        options = FileUploadEmbeddingPolicySerializer(
+            data=request.data,
+            context={
+                "media_only": FileUploadService.is_media_batch(
+                    uploaded_files, file_names
+                )
+            },
+        )
+        options.is_valid(raise_exception=True)
+
         tags_data = request.data.get("tags", "[]")
         tag_ids = FileUploadService.parse_tags(tags_data)
 
@@ -1579,7 +1637,9 @@ class InternalFileUploadView(APIView):
         except json.JSONDecodeError:
             tag_labels = []
         for label in tag_labels:
-            tag, _ = Tag.objects.get_or_create(label=label, defaults={"user": user})
+            tag, _created = Tag.objects.get_or_create(
+                label=label, defaults={"user": user}
+            )
             if tag.id not in tag_ids:
                 tag_ids.append(tag.id)
 
@@ -1597,8 +1657,8 @@ class InternalFileUploadView(APIView):
         except ValueError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            logger.error(f"Internal file upload error: {str(e)}")
+            logger.error("Internal file upload failed (%s)", type(e).__name__)
             return Response(
-                {"error": f"Error uploading files: {str(e)}"},
+                {"error": _("Could not upload the files. Please try again.")},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )

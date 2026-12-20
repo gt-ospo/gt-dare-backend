@@ -1,6 +1,7 @@
 """Ordinary email verification on a disposable test database."""
 
 from allauth.account.models import EmailAddress, EmailConfirmationHMAC
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -41,7 +42,10 @@ class VerificationClaimsTests(TestCase):
         self.assertTrue(user.is_active)
         self.assertEqual(response.data["detail"], "ok")
         self.assertFalse(response.data["approval_required"])
-        refresh = RefreshToken(response.data["refresh"])
+        self.assertNotIn("refresh", response.data)
+        cookie = response.cookies[settings.REST_AUTH["JWT_AUTH_REFRESH_COOKIE"]]
+        self.assertTrue(cookie["httponly"])
+        refresh = RefreshToken(cookie.value)
         access = AccessToken(response.data["access"])
         self.assertEqual(refresh["name"], "Sample Researcher")
         self.assertEqual(access["name"], "Sample Researcher")
@@ -53,6 +57,9 @@ class VerificationClaimsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(address.verified)
         self.assertFalse(user.is_active)
+        self.assertNotIn(
+            settings.REST_AUTH["JWT_AUTH_REFRESH_COOKIE"], response.cookies
+        )
         self.assertNotIn("access", response.data)
         self.assertNotIn("refresh", response.data)
 
@@ -64,5 +71,8 @@ class VerificationClaimsTests(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertTrue(address.verified)
+        self.assertNotIn(
+            settings.REST_AUTH["JWT_AUTH_REFRESH_COOKIE"], response.cookies
+        )
         self.assertNotIn("access", response.data)
         self.assertNotIn("refresh", response.data)

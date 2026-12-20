@@ -27,6 +27,7 @@ init_sentry(
 )
 
 SECRET_KEY = env.SECRET_KEY
+GT_DEPLOYMENT = env.GT_DEPLOYMENT
 
 DEBUG = env.DEBUG == "True"
 
@@ -82,8 +83,10 @@ LOCAL_APPS = [
     "research",
     "libraries",
     "projects",
+    "knowledge_graph",
     "assistant",
     "release_notes",
+    "assessments",
 ]
 
 THIRD_PARTY_APPS = [
@@ -93,6 +96,7 @@ THIRD_PARTY_APPS = [
     "allauth",
     "allauth.account",
     "allauth.socialaccount",
+    "allauth.socialaccount.providers.openid_connect",
     "dj_rest_auth",
     "dj_rest_auth.registration",
     "channels",
@@ -122,7 +126,11 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "allauth.account.middleware.AccountMiddleware",
+    "assessments.middleware.AssessmentLockMiddleware",
 ]
+
+# The frontend is on another origin; without this, downloads lose the server's filename.
+CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 
 ROOT_URLCONF = "dare.urls"
 
@@ -168,36 +176,37 @@ EMAIL_HOST_USER = env.EMAIL_HOST_USER
 EMAIL_HOST_PASSWORD = env.EMAIL_HOST_PASSWORD
 EMAIL_FROM = env.EMAIL_FROM
 DEFAULT_FROM_EMAIL = EMAIL_FROM
-EMAIL_REPLY_TO = os.environ.get("EMAIL_REPLY_TO", "").strip()
+EMAIL_REPLY_TO = env.EMAIL_REPLY_TO
 ACCESS_REQUEST_REVIEW_CC = [
-    address.strip()
-    for address in os.environ.get("ACCESS_REQUEST_REVIEW_CC", "").split(",")
-    if address.strip()
+    address.strip() for address in env.ACCESS_REQUEST_REVIEW_CC if address.strip()
 ]
 # Explicit full origins only; empty keeps production signup HTTPS-only.
 ACCESS_REQUEST_ALLOWED_HTTP_ORIGINS = [
     origin.strip().lower().rstrip("/")
-    for origin in os.environ.get("ACCESS_REQUEST_ALLOWED_HTTP_ORIGINS", "").split(",")
+    for origin in env.ACCESS_REQUEST_ALLOWED_HTTP_ORIGINS
     if origin.strip()
 ]
-EMAIL_PORT = int(env.EMAIL_PORT or 587)
+EMAIL_PORT = env.EMAIL_PORT
 EMAIL_USE_TLS = env.EMAIL_USE_TLS
 EMAIL_USE_SSL = env.EMAIL_USE_SSL
-EMAIL_TIMEOUT = int(os.environ.get("EMAIL_TIMEOUT", "10"))
+EMAIL_TIMEOUT = env.EMAIL_TIMEOUT
 RESEND_API_KEY = env.RESEND_API_KEY or env.EMAIL_HOST_PASSWORD
 EMAIL_PROVIDER, EMAIL_BACKEND = resolve_effective_email_backend(
-    os.environ.get("EMAIL_BACKEND"), env.EMAIL_PROVIDER, env.EMAIL_HOST,
-    env.EMAIL_HOST_USER, env.EMAIL_HOST_PASSWORD,
+    os.environ.get("EMAIL_BACKEND"),
+    env.EMAIL_PROVIDER,
+    env.EMAIL_HOST,
+    env.EMAIL_HOST_USER,
+    env.EMAIL_HOST_PASSWORD,
 )
 EMAIL_DELIVERY_CONFIGURED = email_delivery_configured(
-    EMAIL_BACKEND, EMAIL_HOST, DEFAULT_FROM_EMAIL, RESEND_API_KEY, EMAIL_USE_TLS, EMAIL_USE_SSL
+    EMAIL_BACKEND,
+    EMAIL_HOST,
+    DEFAULT_FROM_EMAIL,
+    RESEND_API_KEY,
+    EMAIL_USE_TLS,
+    EMAIL_USE_SSL,
 )
 
-
-EMAIL_BACKEND = {
-    "django.core.mail.backends.console.EmailBackend": "email_logs.backends.LoggingConsoleEmailBackend",
-    "django.core.mail.backends.smtp.EmailBackend": "email_logs.backends.LoggingSMTPEmailBackend",
-}.get(EMAIL_BACKEND, EMAIL_BACKEND)
 
 SESSION_COOKIE_SECURE = os.environ.get("DJANGO_SECURE_COOKIES", "False") == "True"
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
@@ -207,7 +216,8 @@ SECURE_PROXY_SSL_HEADER = (
     else None
 )
 
-TRUSTED_PROXY_COUNT = int(os.environ.get("TRUSTED_PROXY_COUNT", "0"))
+ACCESS_REQUEST_THROTTLE_RATE = env.ACCESS_REQUEST_THROTTLE_RATE
+TRUSTED_PROXY_COUNT = env.TRUSTED_PROXY_COUNT
 if TRUSTED_PROXY_COUNT < 0:
     raise ImproperlyConfigured("TRUSTED_PROXY_COUNT must be nonnegative.")
 
@@ -272,14 +282,49 @@ ACCOUNT_EMAIL_REQUIRED = True
 ACCOUNT_LOGIN_METHODS = {"email"}
 ACCOUNT_ADAPTER = "users.adapter.AccountAdapter"
 
+# OpenID Connect single sign-on. The identity provider is the deployment's own,
+# so an address it asserts needs no confirmation email and signs in the DARE
+# account that already has it.
+SOCIALACCOUNT_ADAPTER = "users.adapter.SocialAccountAdapter"
+SOCIALACCOUNT_LOGIN_ON_GET = True
+SOCIALACCOUNT_EMAIL_VERIFICATION = "none"
+SOCIALACCOUNT_EMAIL_AUTHENTICATION = True
+SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT = True
+SOCIALACCOUNT_PROVIDERS = {
+    "openid_connect": {
+        "OAUTH_PKCE_ENABLED": True,
+        "SCOPE": env.OIDC_SCOPES,
+        "APPS": (
+            [
+                {
+                    "provider_id": env.OIDC_PROVIDER_ID,
+                    "name": env.OIDC_PROVIDER_NAME,
+                    "client_id": env.OIDC_CLIENT_ID,
+                    "secret": env.OIDC_CLIENT_SECRET,
+                    "settings": {"server_url": env.OIDC_SERVER_URL},
+                }
+            ]
+            if env.OIDC_SERVER_URL and env.OIDC_CLIENT_ID
+            else []
+        ),
+    }
+}
+# The redirect URI sent to the identity provider must match the registered one;
+# behind a TLS-terminating proxy the request itself looks like plain http.
+if (env.DARE_BACKEND_URL or "").startswith("https://"):
+    ACCOUNT_DEFAULT_HTTP_PROTOCOL = "https"
+
 # Signed with the key Research Tools also uses, and identified by email rather
-# than primary key, so a token from either product authenticates against both.
+# than primary key, so its sign-in page can swap a token from here for its own.
+# The audience keeps them apart everywhere else: only a token stamped "dare" is a
+# session here (Socratic Bots, which runs on DARE sessions, checks the same).
+# A refresh returns a new refresh token and blacklists the one it used, so a
+# stolen refresh token stops working as soon as either party refreshes.
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(
-        hours=12
-    ),  # TODO: Change to 1 hour or few mins when refresh logic is implemented
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=1),  # TODO: Change to 1 day
-    "ROTATE_REFRESH_TOKENS": False,
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=env.JWT_ACCESS_TOKEN_MINUTES),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=env.JWT_REFRESH_TOKEN_DAYS),
+    "AUDIENCE": "dare",
+    "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
     "UPDATE_LAST_LOGIN": False,
     "SIGNING_KEY": env.SSO_JWT_KEY,
@@ -288,9 +333,19 @@ SIMPLE_JWT = {
     "LEEWAY": timedelta(seconds=10),  # the two servers' clocks will differ
 }
 
+# The refresh token lives only in an HttpOnly cookie, which page scripts cannot
+# read and the browser sends only to the two endpoints that renew and end a
+# session. SameSite=Strict needs the frontend and API on one site (app.example.edu
+# and api.example.edu). Login opens no Django session: that would be a second
+# credential in the browser, outliving the token.
 REST_AUTH = {
     "USE_JWT": True,
-    "JWT_AUTH_HTTPONLY": False,
+    "SESSION_LOGIN": False,
+    "JWT_AUTH_HTTPONLY": True,
+    "JWT_AUTH_REFRESH_COOKIE": env.JWT_AUTH_REFRESH_COOKIE,
+    "JWT_AUTH_REFRESH_COOKIE_PATH": "/users/api/dj-rest-auth/",
+    "JWT_AUTH_SECURE": True,
+    "JWT_AUTH_SAMESITE": "Strict",
     "JWT_TOKEN_CLAIMS_SERIALIZER": "users.sso.SharedClaimsTokenSerializer",
     "USER_DETAILS_SERIALIZER": "users.api.serializers.CustomUserDetailsSerializer",
     "REGISTER_SERIALIZER": "users.api.serializers.CustomRegisterSerializer",

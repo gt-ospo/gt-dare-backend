@@ -24,6 +24,7 @@ _BREAKDOWN_KEYS = (
     "thinking_summary",
     "estimated",
     "estimated_fields",
+    "unconfirmed",
     "cached_input_tokens",
     "cache_write_input_tokens",
     "sandbox_fee",
@@ -42,13 +43,31 @@ class UsageAccumulator:
 
     def __init__(self) -> None:
         self._rounds: Dict[int, Dict[str, Any]] = {}
+        self._estimates: Dict[int, Dict[str, Any]] = {}
 
     def observe(self, round_index: int, usage: Optional[Dict[str, Any]]) -> None:
         """Record a usage frame for a round (latest frame wins)."""
-        if not usage:
+        if not usage or usage.get("provisional"):
             return
         if not any(usage.get(key) for key in _TOKEN_KEYS) and "cost" not in usage:
             return
+        # Cache counts in the persisted breakdown also feed pricing. Only
+        # expose diagnostic counts for a call without a final usage frame.
+        if usage.get("estimated") or usage.get("unconfirmed"):
+            if round_index not in self._rounds:
+                self._estimates[round_index] = {
+                    key: usage[key]
+                    for key in (
+                        *_TOKEN_KEYS,
+                        "stop_reason",
+                        "estimated",
+                        "estimated_fields",
+                    )
+                    if key in usage
+                }
+                self._estimates[round_index]["unconfirmed"] = True
+            return
+        self._estimates.pop(round_index, None)
         self._rounds[round_index] = usage
 
     def totals(self) -> Dict[str, Any]:
@@ -93,7 +112,7 @@ class UsageAccumulator:
                 },
                 **({"cost": usage["cost"]} if usage.get("cost") is not None else {}),
             }
-            for round_index, usage in sorted(self._rounds.items())
+            for round_index, usage in sorted((self._rounds | self._estimates).items())
         ]
 
     def has_usage(self) -> bool:
@@ -126,11 +145,8 @@ def estimate_usage(
 ) -> Dict[str, Any]:
     """Usage frame for a call stopped before the provider's final count.
 
-    The provider bills the full prompt and every token it generated, so
-    provider-reported numbers win where they exist (Anthropic reports the
-    prompt at stream start, Gemini reports running counts per chunk) and
-    the rest is tokenized. ``estimated_fields`` names what was tokenized;
-    a turn the provider fully reported is not marked estimated.
+    Keep reported counts for display and tokenize missing fields. Even
+    when no estimation is needed, interim counts do not confirm a charge.
     """
     reported = {
         key: value for key, value in (observed or {}).items() if key != "provisional"
@@ -145,6 +161,7 @@ def estimate_usage(
         **reported,
         **counts,
         "total_tokens": input_tokens + output_tokens,
+        "unconfirmed": True,
         "estimated": bool(estimated_fields),
         "estimated_fields": estimated_fields,
         "stop_reason": "stopped by user",

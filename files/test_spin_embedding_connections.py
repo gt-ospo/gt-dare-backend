@@ -26,8 +26,12 @@ class PersonalSpinConnectionTests(TestCase):
         for connection in (None, Mock(base_url="https://elsewhere.invalid/v1")):
             lookup.first.return_value = connection
             with self.subTest(connection=connection):
-                with self.assertRaises(SpinEmbeddingConnectionUnavailable):
+                with self.assertRaises(SpinEmbeddingConnectionUnavailable) as raised:
                     resolve_personal_spin_connection(user, "connection-id")
+                message = str(raised.exception)
+                self.assertIn("Contact support", message)
+                self.assertIn("a separate IBM Granite document", message)
+                self.assertNotIn("using your current SPIN connection", message)
 
     @patch("files.services.spin_embedding_connections.personal_spin_connections")
     def test_owner_can_use_eligible_spin_key(self, personal_connections):

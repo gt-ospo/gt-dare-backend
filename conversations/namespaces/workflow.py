@@ -20,9 +20,11 @@ import socketio
 from conversations.socket_server import sio
 from conversations.namespaces.utils import detect_platform_from_socketio_environ
 from workflows.services.workflow_coordinator import WorkflowCoordinator
-from workflows.services.workflow_run_repository import WorkflowRunRepository
 from asgiref.sync import sync_to_async
 from core.utils.db import db_reconnect_on_stale
+from users.models import User
+from assessments.constants import ASSESSMENT_LOCKED_CODE, ASSESSMENT_LOCKED_MESSAGE
+from assessments.services.participation import running_assessment_for
 from users.sso import user_for_access_token
 
 
@@ -59,10 +61,19 @@ class WorkflowNamespace(socketio.AsyncNamespace):
         if event not in {'connect', 'disconnect'} and args:
             session = self.sessions.get(args[0])
             if session and session.get('user'):
-                user = await WorkflowRunRepository.get_user(session['user'].pk)
-                if not user or not user.is_active or user.is_deleted:
+                active = await sync_to_async(db_reconnect_on_stale)(
+                    User.objects.filter(
+                        pk=session['user'].pk, is_active=True, is_deleted=False
+                    ).exists
+                )
+                if not active:
                     await sio.disconnect(args[0], namespace=self.namespace)
                     return {'error': 'Account inactive or unavailable'}
+                if await sync_to_async(running_assessment_for)(session['user']):
+                    return {
+                        'error': str(ASSESSMENT_LOCKED_MESSAGE),
+                        'code': ASSESSMENT_LOCKED_CODE,
+                    }
         return await super().trigger_event(event, *args)
 
     async def on_connect(self, sid: str, environ: dict, auth: Optional[dict] = None):

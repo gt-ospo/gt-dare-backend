@@ -1,15 +1,15 @@
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Tuple, Union
 
-from asgiref.sync import sync_to_async
+from channels.db import database_sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
 
-from core.config.processing import VECTOR_DIMENSION
 from core.config.vector_db import get_user_namespace
 from core.helpers.pinecone import PineconeClient
 from core.helpers.weaviate import WeaviateClient
 from core.services.document_embedding_profiles import GRANITE, SPIN_PROFILES
+from core.services.embedding_settings import active_embedding
 from files.models import File
 from users.constants import VectorDBChoice
 
@@ -165,7 +165,7 @@ class BaseVectorService(ABC):
         """
         filter_query = {"user_id": str(user_id), "file_id": {"$in": [str(file_id)]}}
 
-        dummy_vector = [0] * VECTOR_DIMENSION
+        dummy_vector = [0] * active_embedding().dimensions
 
         results = self.query_vectors(
             vector=dummy_vector,
@@ -232,9 +232,11 @@ class WeaviateVectorService(BaseVectorService):
         self.client = (
             WeaviateClient(collection_name=collection_name, strict_deletion=True)
             if collection_name and strict_deletion
-            else WeaviateClient(collection_name=collection_name)
-            if collection_name
-            else WeaviateClient()
+            else (
+                WeaviateClient(collection_name=collection_name)
+                if collection_name
+                else WeaviateClient()
+            )
         )
 
     @client_operation
@@ -324,21 +326,5 @@ def get_document_vector_service(user_id, embedding_model, *, backend=None):
 
 
 async def get_vector_service_async(user_id: Optional[int] = None) -> BaseVectorService:
-    """Async version with connection testing."""
-    if user_id is None:
-        return WeaviateVectorService()
-
-    try:
-
-        user_data = await sync_to_async(lambda: User.objects.get(id=user_id))()
-
-        if user_data.vector_db == VectorDBChoice.PINECONE:
-            try:
-                service = PineconeVectorService()
-                return service
-            except Exception as e:
-                return WeaviateVectorService()
-
-        return WeaviateVectorService()
-    except Exception as e:
-        return WeaviateVectorService()
+    """Resolve the user and embedding settings outside the event loop."""
+    return await database_sync_to_async(get_vector_service)(user_id)

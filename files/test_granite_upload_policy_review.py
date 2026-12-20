@@ -2,10 +2,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
+
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from rest_framework.test import APITestCase
+
 from core.services.document_embedding_profiles import GRANITE
 from core.services.file_upload_service import FileUploadService
 from files.constants import DocumentProcessingMode, FileStatus
@@ -68,6 +70,24 @@ class GraniteUploadPolicyReview(APITestCase):
                 self.assertIn("Granite", str(response.data))
                 self.assertEqual(File._base_manager.count(), before)
                 enqueue.assert_not_called()
+
+    def test_tiff_is_a_granite_document_before_conversion(self):
+        with patch(
+            "files.api.serializers.resolve_personal_spin_connection"
+        ) as resolver:
+            response, enqueue = self.upload(
+                files=SimpleUploadedFile(
+                    "scan.tif", b"scan", content_type="image/tiff"
+                ),
+                names="scan.tif",
+                embedding_model="embeddinggemma-2",
+                embedding_connection_id=str(uuid4()),
+            )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("Granite", str(response.data))
+        self.assertFalse(File._base_manager.exists())
+        resolver.assert_not_called()
+        enqueue.assert_not_called()
 
     def test_rejected_document_never_resolves_personal_key(self):
         with patch(

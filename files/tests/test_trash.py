@@ -6,6 +6,9 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
+from conversations.constants import SenderType
+from conversations.models import Conversation, Message
+from files.constants import FileStatus
 from files.models import File
 
 
@@ -67,6 +70,36 @@ class RecentlyDeletedTests(TestCase):
         private = self.make_file(self.other, "private.pdf", deleted=False)
         response = self.client.get(f"/api/files/{private.pk}/view/")
         self.assertEqual(response.status_code, 404)
+
+    def test_shared_preview_requires_an_active_message_and_published_conversation(self):
+        shared = self.make_file(self.other, "shared.pdf", deleted=False)
+        shared.status = FileStatus.PROCESSING
+        shared.save(update_fields=["status"])
+        conversation = Conversation.active_objects.create(
+            user=self.other, is_published=True
+        )
+        message = Message.active_objects.create(
+            conversation=conversation, sender_type=SenderType.PLAYER, message="See file"
+        )
+        message.files.add(shared)
+        url = f"/api/files/{shared.pk}/view/"
+        # An authorized viewer can see the pending status.
+        self.assertEqual(self.client.get(url).status_code, 400)
+        for obj, name in (
+            (message, "is_active"),
+            (message, "is_deleted"),
+            (conversation, "is_active"),
+            (conversation, "is_deleted"),
+            (conversation, "is_published"),
+            (shared, "is_deleted"),
+        ):
+            with self.subTest(model=type(obj).__name__, field=name):
+                value = getattr(obj, name)
+                setattr(obj, name, not value)
+                obj.save(update_fields=[name])
+                self.assertEqual(self.client.get(url).status_code, 404)
+                setattr(obj, name, value)
+                obj.save(update_fields=[name])
 
     def test_restore_brings_a_file_back(self):
         gone = self.make_file(self.user, "gone.pdf")

@@ -18,7 +18,7 @@ from core.test_document_ingestion_map import (
 from files.models import DocumentChunk, File, VectorIndexAttempt
 
 
-class ValidationTests(SimpleTestCase):
+class ValidationTests(TestCase):
     def setUp(self):
         self.vectors = fake_embeddings(
             ["first", "second"], 7, 3, "book.txt", "text/plain"
@@ -234,7 +234,7 @@ class LifecycleTests(PublicationTests):
             backend=1,
         )
         with patch(
-            "core.services.document_processor.get_vector_service",
+            "core.services.document_processor.get_document_vector_service",
             return_value=self.service,
         ):
             with self.captureOnCommitCallbacks(execute=True):

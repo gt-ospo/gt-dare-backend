@@ -22,7 +22,7 @@ from users.services.access_request_service import (
     AccessRequestsUnavailable,
     RequestAlreadyReviewed,
     decide_request,
-    deliver,
+    enqueue_delivery,
     resolve_email_review,
     validate_public_url,
 )
@@ -98,9 +98,9 @@ class DeliveryInline(admin.TabularInline):
         return False
 
     def has_view_permission(self, request, obj=None):
-        return request.user.has_perm("users.view_accessrequest") or request.user.has_perm(
-            "users.change_accessrequest"
-        )
+        return request.user.has_perm(
+            "users.view_accessrequest"
+        ) or request.user.has_perm("users.change_accessrequest")
 
 
 class DecisionInline(admin.TabularInline):
@@ -164,7 +164,9 @@ class AccessRequestAdmin(admin.ModelAdmin):
     def has_change_permission(self, request, obj=None):
         return (
             super().has_change_permission(request, obj)
-            and AccessRequestPolicy.objects.filter(pk=1, reviewers=request.user).exists()
+            and AccessRequestPolicy.objects.filter(
+                pk=1, reviewers=request.user
+            ).exists()
         )
 
     @admin.display(description=_("Review request"))
@@ -192,7 +194,9 @@ class AccessRequestAdmin(admin.ModelAdmin):
                 (
                     _("Record existing admin approval")
                     if obj.registered_user_id
-                    and (obj.registered_user.is_staff or obj.registered_user.is_superuser)
+                    and (
+                        obj.registered_user.is_staff or obj.registered_user.is_superuser
+                    )
                     else _("Approve or decline")
                 )
                 if pending
@@ -304,14 +308,18 @@ class AccessRequestAdmin(admin.ModelAdmin):
             {
                 **self.admin_site.each_context(request),
                 "title": (
-                    _("Change access decision") if revise else _("Review access request")
+                    _("Change access decision")
+                    if revise
+                    else _("Review access request")
                 ),
                 "access_request": obj,
                 "revising": revise,
                 "admin_account": obj.access_managed_in_users
                 or bool(
                     obj.registered_user_id
-                    and (obj.registered_user.is_staff or obj.registered_user.is_superuser)
+                    and (
+                        obj.registered_user.is_staff or obj.registered_user.is_superuser
+                    )
                 ),
                 "user_admin_url": (
                     reverse("admin:users_user_change", args=[obj.registered_user_id])
@@ -336,8 +344,15 @@ class AccessRequestAdmin(admin.ModelAdmin):
         for obj in queryset.exclude(status=RequestState.PENDING):
             self.message_user(
                 request,
-                format_html(_("{} is already reviewed. Use {} to change the decision."),
-                            obj.email, format_html('<a href="{}">{}</a>', reverse("admin:users_accessrequest_revise", args=[obj.pk]), _("Change decision"))),
+                format_html(
+                    _("{} is already reviewed. Use {} to change the decision."),
+                    obj.email,
+                    format_html(
+                        '<a href="{}">{}</a>',
+                        reverse("admin:users_accessrequest_revise", args=[obj.pk]),
+                        _("Change decision"),
+                    ),
+                ),
                 messages.WARNING,
             )
         for obj in queryset.filter(status=RequestState.PENDING):
@@ -354,17 +369,39 @@ class AccessRequestAdmin(admin.ModelAdmin):
                     )
                     count += 1
             except ValidationError as error:
-                self.message_user(request, _("%(email)s: %(reason)s") % {"email": obj.email, "reason": " ".join(error.messages)}, messages.ERROR)
+                self.message_user(
+                    request,
+                    _("%(email)s: %(reason)s")
+                    % {"email": obj.email, "reason": " ".join(error.messages)},
+                    messages.ERROR,
+                )
             except AccessRequestsUnavailable:
-                self.message_user(request, _("Access requests are unavailable. Check Access request settings."), messages.ERROR)
+                self.message_user(
+                    request,
+                    _(
+                        "Access requests are unavailable. Check Access request settings."
+                    ),
+                    messages.ERROR,
+                )
         if count:
-            self.message_user(request, _("Saved %(count)s decision(s). Check delivery results for notifications.") % {"count": count}, messages.SUCCESS)
+            self.message_user(
+                request,
+                _(
+                    "Saved %(count)s decision(s). Check delivery results for notifications."
+                )
+                % {"count": count},
+                messages.SUCCESS,
+            )
 
-    @admin.action(description=_("Approve selected pending requests"), permissions=["change"])
+    @admin.action(
+        description=_("Approve selected pending requests"), permissions=["change"]
+    )
     def approve_requests(self, request, queryset):
         self.decide_selected(request, queryset, approve=True)
 
-    @admin.action(description=_("Decline selected pending requests"), permissions=["change"])
+    @admin.action(
+        description=_("Decline selected pending requests"), permissions=["change"]
+    )
     def decline_requests(self, request, queryset):
         self.decide_selected(request, queryset, approve=False)
 
@@ -376,11 +413,11 @@ class AccessRequestAdmin(admin.ModelAdmin):
         for delivery in AccessRequestDelivery.objects.filter(
             request__in=queryset
         ).exclude(state=DeliveryState.SENT):
-            count += int(deliver(delivery.pk))
+            count += int(enqueue_delivery(delivery.pk))
         self.message_user(
             request,
             _(
-                "Submitted %(count)s email(s). Review delivery records for remaining failures."
+                "Queued %(count)s email(s). Review delivery records after the worker runs."
             )
             % {"count": count},
         )

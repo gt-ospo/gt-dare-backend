@@ -1,33 +1,21 @@
 import logging
-import os
-import uuid
 
 from allauth.account import app_settings as allauth_account_settings
 from allauth.account.models import EmailAddress
-from dj_rest_auth.registration.views import (
-    RegisterView,
-    ResendEmailVerificationView,
-    VerifyEmailView,
-)
+from dj_rest_auth.jwt_auth import set_jwt_refresh_cookie
+from dj_rest_auth.registration.views import ResendEmailVerificationView, VerifyEmailView
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
-from django.core.files.storage import default_storage
 from django.http import Http404
 from django.utils import timezone
-from django_rq import enqueue, get_queue
-from rest_framework import serializers, status, viewsets
+from django_rq import get_queue
+from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from billing.constants import TransactionTypeChoice
-from billing.models import Transaction
-from conversations.constants import SenderType
-from conversations.models import Conversation, Message
-from files.models import File
-from prompts.models import Prompt
 from users.access_request_constants import RequestState
 from users.access_request_models import AccessRequest
 from users.constants import (
@@ -51,21 +39,6 @@ User = get_user_model()
 logger = logging.getLogger(__name__)
 
 
-class CustomRegisterView(RegisterView):
-    """Tells the client whether the verification email can actually be delivered."""
-
-    def get_response_data(self, user):
-        data = super().get_response_data(user)
-        if (
-            allauth_account_settings.EMAIL_VERIFICATION
-            == allauth_account_settings.EmailVerificationMethod.MANDATORY
-        ):
-            configured = getattr(settings, "EMAIL_DELIVERY_CONFIGURED", None)
-            if isinstance(configured, bool):
-                data["email_delivery_configured"] = configured
-        return data
-
-
 class CustomResendEmailVerificationView(ResendEmailVerificationView):
     def create(self, request, *args, **kwargs):
         response = super().create(request, *args, **kwargs)
@@ -81,7 +54,7 @@ class CustomVerifyEmailView(VerifyEmailView):
     This enables auto-login after email verification for a smoother onboarding experience.
 
     Only DARE users receive tokens - Socratic Bots users are redirected to their own
-    frontend and can't use tokens stored in DARE's localStorage anyway.
+    frontend.
     """
 
     def _already_verified_response(self):
@@ -149,7 +122,9 @@ class CustomVerifyEmailView(VerifyEmailView):
         if user.auth_source == AuthSourceChoice.DARE and user.is_active:
             refresh, access = tokens_for(user)
             response_data["access"] = str(access)
-            response_data["refresh"] = str(refresh)
+            response = Response(response_data, status=status.HTTP_200_OK)
+            set_jwt_refresh_cookie(response, str(refresh))
+            return response
 
         return Response(response_data, status=status.HTTP_200_OK)
 

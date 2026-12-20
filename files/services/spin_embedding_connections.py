@@ -21,6 +21,7 @@ def resolve_personal_spin_connection(user, connection_id):
     if connection is None or not is_spin_base_url(connection.base_url):
         raise SpinEmbeddingConnectionUnavailable(
             "This document's saved SPIN connection is unavailable. "
-            "Upload the original file again using your current SPIN connection."
+            "Contact support for help with the original connection. "
+            "Upload the original file again to create a separate IBM Granite document."
         )
     return connection
