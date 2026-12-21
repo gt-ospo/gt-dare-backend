@@ -23,8 +23,8 @@ black . && isort .                                                     # check: 
   `BaseModel` subclasses declare only `active_objects`, which hides soft-deleted and inactive
   rows. Reverse relations (`conversation.messages`) filter the same way. Use `_base_manager`
   when you need every row.
-- **CI does not run tests or linters.** `.github/workflows/` only deploys. Run the `check` skill
-  yourself.
+- **GT runs isolated Django checks** on `dev` and `main`. Run the `check` skill locally for
+  formatting, import order and tests. See [.github/ci/README.md](.github/ci/README.md).
 - **Tests use Django's runner.** They live in `<app>/tests/` or as `test_*.py` beside the module,
   and subclass `TestCase` or `SimpleTestCase`. pytest is not installed.
 - **RQ workers don't reload code.** Restart them after editing anything a job imports.

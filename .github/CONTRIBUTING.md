@@ -39,7 +39,8 @@ Name branches `<author>/<feat|fix|refactor|docs|chore>/<short-description>`.
 
 ### Before you open a PR
 
-Run the check suite (or the `check` skill). CI only deploys, so nothing else catches a failure.
+Run the check suite (or the `check` skill). GT runs Django checks in isolation on `dev` and `main`.
+Formatting and import order still need local verification.
 
 ```bash
 black --check .
@@ -61,6 +62,7 @@ migration notes for anything backwards-incompatible, and screenshots for an API-
 ### Review and merge
 
 - A PR needs at least one approving review from a maintainer and a passing local check suite.
+- For GT releases, include the matching frontend revision in the PR. Release the pair through `gt-dare-deploy`.
 - PRs land as merge commits, so every commit message on the branch must stand on its own.
 - Maintainers may rebase on `dev` before merging.
 - Review for correctness, then design, then style. Mark comments `nit:`, `consider:` or `blocking:`.

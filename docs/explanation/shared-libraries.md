@@ -58,8 +58,8 @@ data. The `weaviate_class` name is the only thread between them.
 1. Read objects from the source Weaviate over REST `/v1/objects` (cursor-paged
    via `after`). We take the **text + metadata**; the source's vectors are
    **ignored by default**.
-2. **Re-embed the text with DARE's own embedder** (`text-embedding-3-large`) →
-   fresh vectors in DARE's space.
+2. **Re-embed the text** with the active deployment model so the library
+   and search queries use the same embedding space.
 3. Map the source's PDF/page fields into our canonical envelope
    (`text` / `title` / `source_ref` + raw fields preserved).
 4. Upsert `{vector, text, metadata}` into the library's Weaviate collection
@@ -93,9 +93,11 @@ python manage.py import_library --library civil-war-pensions \
   --backend weaviate --dry-run
 ```
 
-Those are the only source-specific envs. The target DARE vector store still uses
-the normal `WEAVIATE_HOST` / `WEAVIATE_PORT` settings, and re-embedding uses the
-existing `OPENAI_API_KEY`.
+A dry run previews the stored target for an existing library or the proposed
+target for a new one. It reads the source without creating a catalog row,
+embedding text or writing vectors. For a Weaviate target, the import uses
+`WEAVIATE_HOST` and `WEAVIATE_PORT`. Re-embedding follows the deployment's
+[embedding settings](../reference/configuration.md#embeddings).
 
 ## The critical lesson: verify embedding-space compatibility
 

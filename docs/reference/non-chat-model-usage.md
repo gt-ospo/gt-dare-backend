@@ -25,8 +25,8 @@ hidden uses of the selected chat model.
 | Rolling conversation summary | After each configured group of completed assistant replies; default group size is five | Shared background model | `BackgroundModelService`; queued on the default worker | Yes |
 | Memory extraction | After eligible chat turns and during user-requested historical import | Shared background model | `BackgroundModelService`; queued on the memory worker | Yes |
 | Advanced RAG query analysis | Before retrieval when Advanced RAG is enabled; produces intent, keywords, rewrite, and HyDE text | Shared background model | `BackgroundModelService`; falls back to the raw query if analysis fails | Yes |
-| Memory embeddings | When a memory statement is stored and when memory retrieval embeds a query | `text-embedding-3-small`, 512 dimensions | Direct OpenAI client using the server OpenAI key | No |
-| Document/library embeddings | During chunk ingestion and semantic document queries | `text-embedding-3-large`, normally 3,072 dimensions | Direct OpenAI helper using the server OpenAI key | No |
+| Memory embeddings | When a memory statement is stored and when memory retrieval embeds a query | `MEMORY_EMBEDDING_MODEL`, 512 dimensions | Deployment embedding endpoint | No |
+| Document/library embeddings | During chunk ingestion and semantic document queries | Active embedding model, IBM Granite for new GT documents | [Deployment settings and legacy SPIN indexes](#document-and-library-vectors) | No |
 | Advanced RAG reranking | After candidate retrieval | `BAAI/bge-reranker-v2-m3` by default | Local `sentence-transformers` CrossEncoder | No |
 | Document structure parsing | During file ingestion | Docling's local parsing/layout model stack | Local process; OCR is disabled in this path | No |
 | Document vision enrichment | For figures and textless PDF pages before chunking | The user's `vision_model` default, overridable per OCR run; candidates come from the active wallet, recommendation first (`DOCUMENT_ENRICHMENT_MODEL` for the catalog, newest Gemini Flash for a proxy) | `core/services/vision_model_service.py`; dispatch and billing follow the chosen model's provider or the LiteLLM proxy | No |
@@ -83,31 +83,37 @@ without a structured path (local Llama) are not offered.
   including one repair attempt for malformed structured output.
 - `core/services/rag/query_analyzer.py` — structured retrieval-query analysis.
 
-## Embeddings are separate on purpose, but not unified in routing
+## How embeddings are routed
 
-Embeddings convert text into vectors for similarity search; they do not write a
-chat response.
+The Background model selector has no effect on embeddings. The deployment
+[embedding settings](configuration.md#embeddings) configure an OpenAI-compatible
+endpoint or Vertex AI through `core/helpers/embeddings.py`.
 
 ### Memory vectors
 
-`memory/services/embeddings.py` uses `text-embedding-3-small` with 512
-dimensions. It embeds individual extracted memory statements and retrieval
-queries—not entire conversations. If embedding fails, memory retrieval can
-still use lexical and recency signals.
-
-This path uses the server OpenAI key directly. An embeddings model
-exposed by a LiteLLM proxy is **not** selected automatically, even if the proxy
-lists one.
+`memory/services/embeddings.py` sends individual statements and retrieval queries
+to the configured provider using `MEMORY_EMBEDDING_MODEL`. The memory index
+requires 512 dimensions. If the server cannot provide them, retrieval can still
+use lexical and recency signals.
 
 ### Document and library vectors
 
-`core/helpers/openai.py`, `core/services/document_processor.py`, and the RAG
-retrievers use `text-embedding-3-large` for file chunks and document queries.
-This is a second direct OpenAI path and is also independent of the Background
-model selector.
+GT-DARE uses locally hosted IBM Granite for new document indexes. The GT
+adapter takes its model, dimensions and collection from the environment.
+An OpenAI-compatible model name such as `text-embedding-3-large` can be a
+local alias. Check the configured endpoint before assuming which model or
+provider produced the vectors.
 
-The two embedding pipelines intentionally have different dimensions and vector
-stores, so changing either model requires a compatible re-embedding migration.
+Choosing a SPIN chat model leaves document search unchanged. Older SPIN
+indexes use their original model and the owner's personal connection for
+search and Basic reprocessing. If that connection is unavailable, keep the
+original file and upload a separate copy to create a Granite index.
+
+Shared library imports re-embed the source text with the active deployment
+model by default. Before reusing source vectors or switching models, confirm
+that indexing and retrieval use the same embedding space. Matching model
+labels and vector lengths alone cannot establish compatibility. Re-embed the
+affected corpus if the spaces differ.
 
 ## Retrieval layers that do not call a hosted generative model
 

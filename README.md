@@ -103,6 +103,7 @@ For servers, see [docs/how-to/deploy.md](docs/how-to/deploy.md).
 | Reference | [docs/reference/socketio-events.md](docs/reference/socketio-events.md) | Socket.IO event reference |
 | Reference | [docs/reference/socratic-bots-integration.md](docs/reference/socratic-bots-integration.md) | DARE/Socratic Bots integration contract |
 | Explanation | [docs/explanation/architecture.md](docs/explanation/architecture.md) | Platform and backend architecture |
+| Project | [GT backend checks](.github/ci/README.md) | Branches, migration checks and isolated Django tests |
 | Project | [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | How to file issues and open pull requests |
 | Project | [docs/reference/rules.md](docs/reference/rules.md) | Coding rules and project conventions |
 | Project | [.github/SECURITY.md](.github/SECURITY.md) | Vulnerability disclosure |
