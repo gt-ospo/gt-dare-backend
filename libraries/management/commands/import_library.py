@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 import requests
 from django.core.management.base import BaseCommand, CommandError
 
+from core.config.vector_db import get_library_namespace
 from core.helpers.embeddings import EmbeddingClient
 from libraries.constants import VectorBackend
 from libraries.models import SharedLibrary
@@ -140,9 +141,9 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **opts):
-        source_url = (opts["source_url"] or os.getenv("SOURCE_WEAVIATE_URL", "")).rstrip(
-            "/"
-        )
+        source_url = (
+            opts["source_url"] or os.getenv("SOURCE_WEAVIATE_URL", "")
+        ).rstrip("/")
         source_class = opts["source_class"] or os.getenv("SOURCE_WEAVIATE_CLASS", "")
         api_key = opts["source_api_key"] or os.getenv("SOURCE_WEAVIATE_API_KEY", "")
         batch_size = opts["batch_size"]
@@ -161,7 +162,7 @@ class Command(BaseCommand):
                 "SOURCE_WEAVIATE_CLASS."
             )
 
-        library = self._get_or_create_library(opts["library"], opts)
+        library = self._target_library(opts["library"], opts)
         container = (
             library.weaviate_class
             if library.backend == VectorBackend.WEAVIATE
@@ -261,14 +262,19 @@ class Command(BaseCommand):
             )
         )
 
-    def _get_or_create_library(self, slug: str, opts: Dict) -> SharedLibrary:
+    def _target_library(self, slug: str, opts: Dict) -> SharedLibrary:
+        defaults = {
+            "name": opts["name"] or slug,
+            "curator": opts["curator"],
+            "backend": opts["backend"],
+        }
+        if opts["dry_run"]:
+            # A preview needs the same target without calling SharedLibrary.save().
+            return SharedLibrary.objects.filter(slug=slug).first() or SharedLibrary(
+                slug=slug, namespace=get_library_namespace(slug), **defaults
+            )
         library, created = SharedLibrary.objects.get_or_create(
-            slug=slug,
-            defaults={
-                "name": opts["name"] or slug,
-                "curator": opts["curator"],
-                "backend": opts["backend"],
-            },
+            slug=slug, defaults=defaults
         )
         if created:
             self.stdout.write(self.style.SUCCESS(f"Created SharedLibrary '{slug}'."))

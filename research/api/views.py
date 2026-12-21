@@ -8,7 +8,8 @@ import logging
 import zipfile
 
 from asgiref.sync import sync_to_async
-from django.db.models import F, Max
+from django.db.models import F, OuterRef, Subquery
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from djangorestframework_camel_case.render import CamelCaseJSONRenderer
@@ -117,8 +118,14 @@ class ResearchProjectViewSet(
         return ResearchProjectSerializer
 
     def get_queryset(self):
+        # Use the same visible runs and timestamps as the project detail view.
+        latest = (
+            ResearchAgentRun.active_objects.filter(project_id=OuterRef("pk"))
+            .annotate(ran_at=Coalesce("started_at", "created_at"))
+            .order_by("-ran_at")
+        )
         return ResearchProject.active_objects.filter(user=self.request.user).annotate(
-            last_run_at=Max("agent_runs__created_at")
+            last_run_at=Subquery(latest.values("ran_at")[:1])
         )
 
     def perform_create(self, serializer):

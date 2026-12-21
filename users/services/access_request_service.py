@@ -4,7 +4,6 @@ import logging
 import secrets
 import uuid
 from datetime import timedelta
-from functools import partial
 from smtplib import SMTPException
 from urllib.parse import urljoin, urlsplit
 
@@ -99,12 +98,19 @@ def enqueue_delivery(delivery_id):
             "users.tasks.deliver_access_request", delivery_id, job_timeout=60
         )
     except RedisError:
-        AccessRequestDelivery.objects.filter(pk=delivery_id).exclude(
-            state__in=[DeliveryState.SENT, DeliveryState.SENDING]
-        ).update(state=DeliveryState.FAILED, failure_reason="mail_queue_unavailable")
-        logger.warning("Access request delivery %s could not be queued", delivery_id)
-        return False
-    return True
+        failure = "mail_queue_unavailable"
+    except Exception:
+        # A queue adapter can fail with private details. Keep each reviewer retryable.
+        failure = "mail_queue_error"
+    else:
+        return True
+    AccessRequestDelivery.objects.filter(pk=delivery_id).exclude(
+        state__in=[DeliveryState.SENT, DeliveryState.SENDING]
+    ).update(state=DeliveryState.FAILED, failure_reason=failure)
+    logger.warning(
+        "Access request delivery %s could not be queued (%s)", delivery_id, failure
+    )
+    return False
 
 
 def active_policy():
@@ -133,7 +139,18 @@ def queue_delivery(access_request, kind, recipient, reviewer=None):
         defaults={"reviewer": reviewer},
     )
     if created:
-        transaction.on_commit(partial(enqueue_delivery, delivery.pk), robust=True)
+        delivery_id = delivery.pk
+
+        def enqueue_after_commit():
+            try:
+                enqueue_delivery(delivery_id)
+            except DatabaseError:
+                # The original record is committed even if writing the failure state fails.
+                logger.error(
+                    "Could not record queue failure for delivery %s", delivery_id
+                )
+
+        transaction.on_commit(enqueue_after_commit, robust=True)
     return delivery
 
 

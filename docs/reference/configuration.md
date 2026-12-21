@@ -188,9 +188,15 @@ server, use a model that can return 512 dimensions.
 
 ### Changing the embedding model
 
-Vectors from different models are not comparable, so a new model means re-embedding every
-document. An admin does this in Django admin, under **Platform settings → Embeddings**,
-without a restart:
+GT-DARE keeps IBM Granite fixed for new documents. The GT deployment and
+its local Granite adapters use the environment model and collection, even
+when an older Platform settings override exists. See [Document and library
+vectors](non-chat-model-usage.md#document-and-library-vectors) for existing
+SPIN indexes.
+
+On deployments that allow switching models, changing the embedding space
+requires re-embedding documents. An administrator can do this in Django admin
+under **Platform settings → Embeddings** without a restart.
 
 1. Pick a model. The list shows what the provider in `EMBEDDING_PROVIDER` serves: on
    OpenAI and Vertex AI, their embedding models; on a custom endpoint such as LiteLLM or
