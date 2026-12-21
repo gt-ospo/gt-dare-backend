@@ -1,0 +1,35 @@
+name: GT backend checks
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gt-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend
+    if: >-
+      github.repository == 'gt-ospo/gt-dare-backend' &&
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Confirm the SSH jobs only run at CMU
+        run: ruby scripts/check-deploy-guards.rb
+      - name: Build the CPU backend and cache both tokenizers
+        shell: bash
+        run: bash .github/ci/build-backend.sh gt-backend-check
+      - name: Check migrations and run the Django suite with disposable services
+        run: bash .github/ci/check-backend.sh gt-backend-check
